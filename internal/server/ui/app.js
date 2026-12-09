@@ -17,7 +17,7 @@ const TABS = [
   { id: "renamed", label: "Noms différents", statuses: ["renamed"], selectable: true, empty: "", note: "Mêmes fichiers que sur V3X, sous d'autres noms. D3X ajoute la release V3X à l'arrêt, donne à ses fichiers les noms de ta copie dans le client, puis vérifie : elle ne démarre qu'à 100 %. Rien n'est créé, déplacé ni renommé sur ton disque." },
   { id: "none", label: "Pas sur V3X", statuses: ["none"], selectable: true, empty: "", note: "Ces releases n'existent pas sur V3X : de bonnes candidates à un upload. « Publier » ouvre la fiche d'une release ; coches-en plusieurs pour les passer au crible du Lot." },
   { id: "same", label: "Même vidéo", statuses: ["same_video"], selectable: true, empty: "", note: "La vidéo de ta copie est sur V3X à l'octet près, sous une autre forme (autre nom, .nfo en plus ou en moins, dossier au lieu d'un fichier seul). D3X pose la release V3X sur ta copie, à l'arrêt, et la fait vérifier : elle ne démarre que si tout est identique. S'il ne lui manque que de petits fichiers annexes (.nfo, sous-titres), le client les télécharge, puis seede. Aucun fichier de ta copie n'est déplacé ni remplacé." },
-  { id: "other", label: "Autres", statuses: ["gone_v3x", "partial", "error", "removed", "missing"], empty: "" },
+  { id: "other", label: "Autres", statuses: ["gone_v3x", "partial", "error", "removed", "missing", "same_video_no"], empty: "" },
 ];
 
 const STATUS = {
@@ -31,6 +31,7 @@ const STATUS = {
   renamed: ["Noms différents", "warn"],
   none: ["Pas sur V3X", ""],
   same_video: ["Même vidéo sur V3X", ""],
+  same_video_no: ["Pose impossible", "warn"],
   gone_v3x: ["Retirée de V3X", "warn"],
   partial: ["Téléchargé en partie", ""],
   error: ["Illisible", "bad"],
@@ -1748,6 +1749,13 @@ function rowEl(r) {
     b.addEventListener("click", () => copyDiag(r, b));
     box.append(b);
   }
+  if (r.status === "same_video" && r.canAdd && r.refused) {
+    const b = el("button", "btn small", "Réessayer");
+    b.type = "button";
+    b.title = "Remet cette release en file : le refus (ton client, ton disque) peut avoir été réglé depuis.";
+    b.addEventListener("click", () => retryRow(r, b));
+    box.append(b);
+  }
   if (r.status === "failed") {
     const rb = el("button", "btn small", "Revérifier");
     rb.title = "Relance la vérification dans ton client : la release démarre si elle atteint 100 %.";
@@ -1776,7 +1784,7 @@ function rowEl(r) {
 
 // Lignes dont le classement peut surprendre : leur diagnostic se copie (1.1.28,
 // Ori de Nayr).
-const DIAG_STATUSES = ["none", "same_video", "renamed", "in_client", "partial", "error", "gone_v3x"];
+const DIAG_STATUSES = ["none", "same_video", "renamed", "in_client", "partial", "error", "gone_v3x", "same_video_no"];
 
 async function copyDiag(r, btn) {
   btn.disabled = true;
@@ -1861,6 +1869,17 @@ async function applySelected() {
     if (e.message !== "session") toast(e.message, "bad");
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function retryRow(r, btn) {
+  btn.disabled = true;
+  try {
+    await api("/ui/apply", { keys: [r.key] });
+    poll();
+  } catch (e) {
+    btn.disabled = false;
+    if (e.message !== "session") toast(e.message, "bad");
   }
 }
 

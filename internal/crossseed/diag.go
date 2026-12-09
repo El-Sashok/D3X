@@ -90,7 +90,7 @@ func (e *Engine) Diag(ctx context.Context, key, version string) (string, bool) {
 // statusLabel : l'état tel que la page l'affiche.
 var statusLabel = map[string]string{
 	StAdd: "À ajouter", StRenamed: "Noms différents", StInClient: "Déjà dans le client", StOnV3X: "Seedé pour V3X",
-	StNone: "Pas sur V3X", StSameVideo: "Même vidéo ou même fichier sur V3X", StGone: "Retirée de V3X",
+	StNone: "Pas sur V3X", StSameVideo: "Même vidéo ou même fichier sur V3X", StSameVideoNo: "Pose impossible", StGone: "Retirée de V3X",
 	StPartial: "Téléchargé en partie", StError: "Illisible", StMissing: "Absente du disque",
 }
 

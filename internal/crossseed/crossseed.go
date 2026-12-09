@@ -58,6 +58,9 @@ const (
 	// plus, dossier au lieu d'un fichier seul) : pas « Pas sur V3X » (Luci,
 	// 21/10/26).
 	StSameVideo = "same_video"
+	// L'ajout d'une ligne « Même vidéo » est refusé pour une raison que rien ne
+	// changera tout seul : la ligne quitte « À poser sur ta copie ».
+	StSameVideoNo = "same_video_no"
 )
 
 // Domaines de V3X : un torrent qui annonce déjà chez nous est ignoré.
@@ -119,6 +122,9 @@ type Row struct {
 	// CanAdd : ligne « noms différents » ajoutable (le client sait renommer),
 	// ou « même vidéo » à poser sur ta copie (1.1.71).
 	CanAdd bool `json:"canAdd,omitempty"`
+	// Refused : le dernier ajout de cette ligne « même vidéo » a été refusé pour
+	// une raison réglable (Detail) : « Réessayer ».
+	Refused bool `json:"refused,omitempty"`
 	// Path : l'emplacement de la copie, vu par le client.
 	Path string `json:"path,omitempty"`
 	// Client : le client qui a cette copie (identifiant), et son nom.
@@ -168,6 +174,25 @@ func addHosts(list, hosts []string) []string {
 type RowCopy struct {
 	Client string
 	Path   string
+
+	hash, contentPath, category string
+	sig                         *Sig
+}
+
+func (r *Row) asCopy() RowCopy {
+	return RowCopy{Client: r.Client, Path: r.Path, hash: r.hash, contentPath: r.contentPath, category: r.category, sig: r.sig}
+}
+
+// copies : la copie de la ligne, puis les autres fusionnées dedans.
+func (r *Row) copies() []RowCopy {
+	return append([]RowCopy{r.asCopy()}, r.Alts...)
+}
+
+// withCopy : la ligne telle qu'elle serait pour la copie c.
+func (r *Row) withCopy(c RowCopy) Row {
+	cr := *r
+	cr.Client, cr.Path, cr.hash, cr.contentPath, cr.category, cr.sig = c.Client, c.Path, c.hash, c.contentPath, c.category, c.sig
+	return cr
 }
 
 // Progress décrit l'analyse en cours.
@@ -665,7 +690,7 @@ func (e *Engine) runScan(ctx context.Context) error {
 		}
 		if f := firstOf[r.Match.ID]; f != nil {
 			f.Copies += r.Copies
-			f.Alts = append(append(f.Alts, RowCopy{Client: r.Client, Path: r.Path}), r.Alts...)
+			f.Alts = append(append(f.Alts, r.asCopy()), r.Alts...)
 			f.Trackers = addHosts(f.Trackers, r.Trackers)
 			delete(rows, r.Key)
 			continue
@@ -684,7 +709,7 @@ func (e *Engine) runScan(ctx context.Context) error {
 		}
 		if f := sameRelease[r.sig.ContentHash]; f != nil {
 			f.Copies += r.Copies
-			f.Alts = append(append(f.Alts, RowCopy{Client: r.Client, Path: r.Path}), r.Alts...)
+			f.Alts = append(append(f.Alts, r.asCopy()), r.Alts...)
 			f.Trackers = addHosts(f.Trackers, r.Trackers)
 			delete(rows, r.Key)
 			continue
@@ -1039,7 +1064,7 @@ func (e *Engine) watchOf(r *Row) *watch {
 
 // Groupes de la page (un onglet chacun) : à l'intérieur d'un groupe, l'ordre
 // ne dépend pas du statut, pour que les lignes ne sautent pas pendant l'ajout.
-var statusGroup = map[string]int{StAdd: 0, StQueued: 0, StChecking: 0, StFailed: 0, StSeeding: 1, StInClient: 1, StOnV3X: 1, StRenamed: 2, StSameVideo: 3, StNone: 3, StPartial: 4, StError: 4, StRemoved: 4, StGone: 4}
+var statusGroup = map[string]int{StAdd: 0, StQueued: 0, StChecking: 0, StFailed: 0, StSeeding: 1, StInClient: 1, StOnV3X: 1, StRenamed: 2, StSameVideo: 3, StSameVideoNo: 4, StNone: 3, StPartial: 4, StError: 4, StRemoved: 4, StGone: 4}
 
 // Rows renvoie les lignes, les plus utiles d'abord : à ajouter, et parmi
 // elles les releases les moins seedées sur V3X (celles qui ont besoin de toi).

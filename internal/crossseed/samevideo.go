@@ -185,7 +185,7 @@ func freeFor(targets []string, local []torrent.File, lookup lookupFunc) error {
 	}
 	for _, rel := range targets {
 		if localSet[strings.ToLower(rel)] {
-			return errors.New("« " + rel + " » existe déjà dans ta copie, avec un autre contenu : le télécharger l'écraserait")
+			return &FinalError{"« " + rel + " » existe déjà dans ta copie, avec un autre contenu : le télécharger l'écraserait"}
 		}
 		exists, supported, err := lookup(rel)
 		if err != nil {
@@ -201,27 +201,43 @@ func freeFor(targets []string, local []torrent.File, lookup lookupFunc) error {
 	return nil
 }
 
-// addSameVideo : la release V3X posée sur ta copie, dans le client tg qui l'a.
-// Dans l'ordre : même rangement (aucun renommage, n'importe quel client),
-// dossier de la fiche retiré (qBittorrent), renommages dans le client, liens
-// physiques dans le dossier de liens.
-func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) (string, string) {
-	q, cfg := tg.Client, WithCategory(env.Cfg, r.category)
-	m := r.Match
-	raw, err := env.V3X.DownloadTorrent(ctx, &v3x.Retry{}, m.ID)
+// FinalError : un refus que rien ne changera tout seul (la vidéo de la fiche
+// absente de ta copie, des fichiers qui ne sont pas des annexes, un nom pris
+// par un fichier de ta copie) : la ligne ne se retente pas.
+type FinalError struct{ Reason string }
+
+func (e *FinalError) Error() string { return e.Reason }
+
+// IsFinal dit si err est un refus définitif (un *FinalError). Toute autre
+// erreur est réglable : emplacement occupé, disque invérifiable, client qui ne
+// renomme pas, liens impossibles, client injoignable.
+func IsFinal(err error) bool {
+	var fe *FinalError
+	return errors.As(err, &fe)
+}
+
+// sameVideoCand : une copie sur laquelle la release V3X peut se poser, avec
+// la stratégie que planPlace a retenue pour elle.
+type sameVideoCand struct {
+	row     Row
+	tg      Target
+	cfg     *config.Config
+	save    string
+	local   []torrent.File
+	pairs   []client.Rename
+	missing []torrent.File
+	minP    float64
+	all     []client.Torrent
+	plan    copyPlan
+}
+
+// prepareCopy : ce qu'il faut pour poser t sur la copie cr, ou le refus
+// (un *FinalError quand il est définitif).
+func (e *Engine) prepareCopy(ctx context.Context, env *Env, tg Target, cr Row, t *torrent.Torrent) (*sameVideoCand, error) {
+	q, cfg := tg.Client, WithCategory(env.Cfg, cr.category)
+	files, _, err := q.Files(ctx, cr.hash)
 	if err != nil {
-		return StSameVideo, err.Error()
-	}
-	t, err := torrent.Parse(raw)
-	if err != nil {
-		return StSameVideo, "le .torrent reçu de V3X est illisible"
-	}
-	if !strings.EqualFold(t.InfoHash, m.InfoHash) {
-		return StSameVideo, "le .torrent reçu ne correspond pas à la fiche (info-hash différent)"
-	}
-	files, _, err := q.Files(ctx, r.hash)
-	if err != nil {
-		return StSameVideo, "fichiers de ta copie illisibles : " + err.Error()
+		return nil, errors.New("fichiers de ta copie illisibles : " + err.Error())
 	}
 	var local []torrent.File
 	for _, f := range files {
@@ -230,54 +246,119 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 		}
 	}
 	if len(local) == 0 {
-		return StSameVideo, "fichiers de ta copie illisibles"
+		return nil, errors.New("fichiers de ta copie illisibles")
 	}
 	root := local[0].Path
 	if i := strings.IndexByte(root, '/'); i >= 0 {
 		root = root[:i]
 	}
-	save, ok := saveDir(r.contentPath, root)
+	save, ok := saveDir(cr.contentPath, root)
 	if !ok && len(local) == 1 {
-		save, ok = saveDir(r.contentPath, local[0].Path)
+		save, ok = saveDir(cr.contentPath, local[0].Path)
 	}
 	if !ok {
-		return StSameVideo, "emplacement de ta copie introuvable dans le client"
+		return nil, errors.New("emplacement de ta copie introuvable dans le client")
 	}
 	pairs, missing := PairSubset(t.Files, local)
 	if !biggestPaired(t.Files, pairs) {
-		return StSameVideo, "la vidéo de la release V3X n'a pas d'équivalent de même taille dans ta copie"
+		return nil, &FinalError{"la vidéo de la release V3X n'a pas d'équivalent de même taille dans ta copie"}
 	}
 	var minP float64
 	if len(missing) > 0 {
 		_, p, ok := completable(t, missing)
 		if !ok {
-			return StSameVideo, fmt.Sprintf("il manque à ta copie %d fichier%s de la release V3X, pas seulement de petites annexes (.nfo, image, sous-titre) : ajout impossible", len(missing), plural(len(missing)))
+			return nil, &FinalError{fmt.Sprintf("il manque à ta copie %d fichier%s de la release V3X, pas seulement de petites annexes (.nfo, image, sous-titre) : ajout impossible", len(missing), plural(len(missing)))}
 		}
 		minP = p
 	}
 	all, err := q.List(ctx, nil)
 	if err != nil {
-		return StSameVideo, err.Error()
+		return nil, err
 	}
-	hash, detail, err := e.PlaceOnCopy(ctx, tg, cfg, e.linkerFor(cfg, tg), r.Key, m.ID, raw, t, save, r.contentPath, local, pairs, missing, all)
+	plan, err := e.planPlace(ctx, tg, cfg, e.linkerFor(cfg, tg), t, save, cr.contentPath, local, pairs, missing, all)
 	if err != nil {
 		var le *LinkError
-		switch {
-		case errors.Is(err, ErrInClient):
-			return StInClient, ""
-		case errors.As(err, &le):
-			return StSameVideo, le.Reason
-		case hash == "":
+		if errors.As(err, &le) {
+			return nil, errors.New(le.Reason)
+		}
+		return nil, err
+	}
+	return &sameVideoCand{row: cr, tg: tg, cfg: cfg, save: save, local: local, pairs: pairs, missing: missing, minP: minP, all: all, plan: plan}, nil
+}
+
+// addSameVideo : la release V3X posée sur ta copie, dans le client tg qui l'a.
+// Dans l'ordre : même rangement (aucun renommage, n'importe quel client),
+// dossier de la fiche retiré (qBittorrent), renommages dans le client, liens
+// physiques dans le dossier de liens. Quand plusieurs copies correspondent à
+// la fiche, la pose la plus simple l'emporte, et une copie refusée pour une
+// raison réglable laisse la place à la suivante. Le refus rendu est définitif
+// (StSameVideoNo) quand toutes les copies le sont.
+func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) (string, string) {
+	m := r.Match
+	raw, err := env.V3X.DownloadTorrent(ctx, &v3x.Retry{}, m.ID)
+	if err != nil {
+		return StSameVideo, err.Error()
+	}
+	t, err := torrent.Parse(raw)
+	if err != nil {
+		return StSameVideoNo, "le .torrent reçu de V3X est illisible"
+	}
+	if !strings.EqualFold(t.InfoHash, m.InfoHash) {
+		return StSameVideoNo, "le .torrent reçu ne correspond pas à la fiche (info-hash différent)"
+	}
+	copies := r.copies()
+	var cands []*sameVideoCand
+	var refusals []error
+	for _, c := range copies {
+		ctg := tg
+		if c.Client != r.Client {
+			p := env.Get(c.Client)
+			if p == nil {
+				refusals = append(refusals, env.Unreachable(c.Client))
+				continue
+			}
+			ctg = *p
+		}
+		cand, err := e.prepareCopy(ctx, env, ctg, r.withCopy(c), t)
+		if err != nil {
+			refusals = append(refusals, err)
+			continue
+		}
+		cands = append(cands, cand)
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].plan.kind < cands[j].plan.kind })
+	for _, c := range cands {
+		hash, detail, err := e.PlaceOnCopy(ctx, c.tg, c.cfg, e.linkerFor(c.cfg, c.tg), r.Key, m.ID, raw, t, c.save, c.row.contentPath, c.local, c.pairs, c.missing, c.all)
+		if err != nil {
+			var le *LinkError
+			switch {
+			case errors.Is(err, ErrInClient):
+				return StInClient, ""
+			case errors.As(err, &le):
+				refusals = append(refusals, errors.New(le.Reason))
+				continue
+			case hash == "":
+				refusals = append(refusals, err)
+				continue
+			}
+			return StFailed, err.Error()
+		}
+		if c.minP > 0 {
+			e.allowMissing(hash, c.minP)
+			n := len(c.missing)
+			detail += map[bool]string{true: " ; après la vérification, le client télécharge le petit fichier manquant, puis seede", false: fmt.Sprintf(" ; après la vérification, le client télécharge les %d petits fichiers manquants, puis seede", n)}[n == 1]
+		}
+		if len(copies) > 1 && c.row.Path != "" {
+			detail += " (copie « " + c.row.Path + " »)"
+		}
+		return StChecking, detail
+	}
+	for _, err := range refusals {
+		if !IsFinal(err) {
 			return StSameVideo, err.Error()
 		}
-		return StFailed, err.Error()
 	}
-	if minP > 0 {
-		e.allowMissing(hash, minP)
-		n := len(missing)
-		detail += map[bool]string{true: " ; après la vérification, le client télécharge le petit fichier manquant, puis seede", false: fmt.Sprintf(" ; après la vérification, le client télécharge les %d petits fichiers manquants, puis seede", n)}[n == 1]
-	}
-	return StChecking, detail
+	return StSameVideoNo, refusals[0].Error()
 }
 
 // placeKind : la stratégie retenue par planPlace.
@@ -375,6 +456,9 @@ func (e *Engine) planPlace(ctx context.Context, tg Target, cfg *config.Config, l
 		return copyPlan{kind: placeLinked}, nil
 	}
 	if renErr != nil {
+		if IsFinal(renErr) {
+			return copyPlan{}, &FinalError{renErr.Error() + " : ajout à faire à la main"}
+		}
 		return copyPlan{}, errors.New(renErr.Error() + " : ajout à faire à la main")
 	}
 	return copyPlan{}, errors.New(q.Kind() + " ne sait pas renommer les fichiers d'un torrent : ajout impossible (ou active les liens dans les réglages)")

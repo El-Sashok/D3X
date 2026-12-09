@@ -221,7 +221,7 @@ func TestSameVideoApply(t *testing.T) {
 		}
 		waitFor(t, func() bool {
 			for _, r := range e.Rows() {
-				if r.Key == keyOf[c.name] && r.Status == StSameVideo && strings.Contains(r.Detail, c.refusal) {
+				if r.Key == keyOf[c.name] && r.Status == StSameVideoNo && !r.CanAdd && strings.Contains(r.Detail, c.refusal) {
 					return true
 				}
 			}

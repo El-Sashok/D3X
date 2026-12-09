@@ -46,7 +46,7 @@ func (e *Engine) Apply(keys []string) (int, error) {
 		if st := e.statusOf(r); st != StAdd && !((st == StRenamed || st == StSameVideo) && r.CanAdd) {
 			continue
 		}
-		r.Status = StQueued
+		r.Status, r.Refused = StQueued, false
 		e.queue = append(e.queue, k)
 		queued[k] = true
 		n++
@@ -102,6 +102,10 @@ func (e *Engine) runQueue(ctx context.Context) {
 		e.mu.Lock()
 		if cur := e.rows[k]; cur != nil {
 			cur.Status, cur.Detail = status, detail
+			cur.Refused = status == StSameVideo
+			if status == StSameVideoNo {
+				cur.CanAdd = false
+			}
 		}
 		e.batchOK++
 		e.touch()
@@ -129,7 +133,17 @@ func (e *Engine) addOne(ctx context.Context, r *Row) (string, string) {
 		return again, env.Unreachable(r.Client).Error()
 	}
 	if r.Match != nil && r.Match.Kind == "renamed" {
-		return e.addRenamed(ctx, env, *tg, r)
+		st, detail := e.addRenamed(ctx, env, *tg, r)
+		for _, c := range r.Alts {
+			if st != StRenamed {
+				break
+			}
+			if ctg := env.Get(c.Client); ctg != nil {
+				cr := r.withCopy(c)
+				st, detail = e.addRenamed(ctx, env, *ctg, &cr)
+			}
+		}
+		return st, detail
 	}
 	if r.Match != nil && (r.Match.Kind == "same_video" || r.Match.Kind == "same_file") {
 		return e.addSameVideo(ctx, env, *tg, r)
