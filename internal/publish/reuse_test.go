@@ -717,3 +717,110 @@ func TestReuseNonUTF8Refused(t *testing.T) {
 		})
 	}
 }
+
+// seeding : le client seede ce plan local : même contenu que le dossier, sous
+// un autre nom, avec une taille que la fenêtre de taille ne retient pas.
+func seeding(local *maketorrent.Plan, total int64) func(e *qbit.Torrent) {
+	return func(e *qbit.Torrent) {
+		e.ContentPath, e.SavePath, e.TotalSize = local.Root, filepath.Dir(local.Root), total
+	}
+}
+
+func TestReuseByContentPath(t *testing.T) {
+	parent := isolate(t)
+	files := map[string][]byte{"Fictive.Show.S01E01.mkv": randBytes(1, 1<<20), "Fictive.Show.S01E02.mkv": randBytes(2, 1<<20+7)}
+	cd := mkRelease(t, parent, "Fictive.Show.2013.INTEGRALE", files)
+	ld := mkRelease(t, parent+"/local", "Fictive.Show.INTEGRALE", map[string][]byte{"Fictive.Show.S01E01.mkv": files["Fictive.Show.S01E01.mkv"], "Fictive.Show.S01E02.mkv": files["Fictive.Show.S01E02.mkv"], "Fictive.Show.nfo": []byte("fait main")})
+	cp, local := scan(t, cd), scan(t, ld)
+	fc := fakeOf(t, cp, clientTorrent(t, cp), seeding(local, cp.Total+1<<30))
+	fc.list["bb22"] = &fakeEnt{Torrent: qbit.Torrent{Hash: "bb22", Name: "Autre", State: "stoppedUP", Progress: 1, Size: local.Total, TotalSize: local.Total, ContentPath: "/Autre/Autre", SavePath: "/Autre"}, raw: []byte("pas un torrent")}
+	raw, _, ok := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
+	if !ok {
+		t.Fatal("torrent qui seede le dossier, de taille hors fenêtre : reprise refusée")
+	}
+	tt, err := torrent.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tt.Name != "Fictive.Show.2013.INTEGRALE" || len(tt.Files) != 2 {
+		t.Fatalf("nom %q, fichiers %+v", tt.Name, tt.Files)
+	}
+	if fc.exports != 1 {
+		t.Fatalf("le torrent qui seede le dossier passe avant : %d exports", fc.exports)
+	}
+}
+
+func TestReuseByContentPathMismatchFallsBack(t *testing.T) {
+	parent := isolate(t)
+	a, b := randBytes(1, 1<<20), randBytes(2, 1<<20+7)
+	cd := mkRelease(t, parent, "Fictive.Show.2013.INTEGRALE", map[string][]byte{"Fictive.Show.S01E01.mkv": a})
+	od := mkRelease(t, parent, "Fictive.Show.AUTRE", map[string][]byte{"Fictive.Show.S01E01.mkv": a, "Fictive.Show.S01E02.mkv": b})
+	ld := mkRelease(t, parent+"/local", "Fictive.Show.INTEGRALE", map[string][]byte{"Fictive.Show.S01E01.mkv": a, "Fictive.Show.S01E02.mkv": b})
+	cp, op, local := scan(t, cd), scan(t, od), scan(t, ld)
+	fc := fakeOf(t, cp, clientTorrent(t, cp), seeding(local, cp.Total))
+	fc.list["bb22"] = &fakeEnt{Torrent: qbit.Torrent{Hash: "bb22", Name: op.Name, State: "stoppedUP", Progress: 1, Size: op.Total, TotalSize: op.Total, ContentPath: op.Root, SavePath: parent}, raw: clientTorrent(t, op)}
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	defer log.SetOutput(os.Stderr)
+	raw, _, ok := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
+	if !ok {
+		t.Fatal("le torrent du dossier ne correspond pas : la recherche par taille doit continuer")
+	}
+	if tt, err := torrent.Parse(raw); err != nil || tt.Name != "Fictive.Show.AUTRE" {
+		t.Fatalf("reprise du mauvais torrent : %v %v", tt, err)
+	}
+	if !strings.Contains(out.String(), "torrent qui seede ce dossier aa11 ne correspond pas") {
+		t.Fatalf("refus du torrent du dossier non journalisé : %q", out.String())
+	}
+	if fc.exports != 2 {
+		t.Fatalf("%d exports, 2 attendus", fc.exports)
+	}
+}
+
+func TestReuseSubfolderTorrentNotWhole(t *testing.T) {
+	parent := isolate(t)
+	a, b := randBytes(1, 1<<20), randBytes(2, 3<<20)
+	ld := mkRelease(t, parent+"/local", "Fictive.Show.INTEGRALE", map[string][]byte{"Fictive.Show.S01E01.mkv": a, "Sub/Fictive.Show.S01E02.mkv": b})
+	sub := scan(t, filepath.Join(ld, "Sub"))
+	local := scan(t, ld)
+	fc := fakeOf(t, sub, clientTorrent(t, sub), func(e *qbit.Torrent) {
+		e.ContentPath, e.SavePath = sub.Root, ld
+	})
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	defer log.SetOutput(os.Stderr)
+	if _, _, ok := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress); ok {
+		t.Fatal("un torrent qui seede un sous-dossier ne couvre pas la release")
+	}
+	if fc.exports != 0 || strings.Contains(out.String(), "seede ce dossier") {
+		t.Fatalf("sous-dossier pris pour la release : %d exports, %q", fc.exports, out.String())
+	}
+}
+
+func TestReuseSingleFileByContentPath(t *testing.T) {
+	parent := isolate(t)
+	data := randBytes(1, 3<<20)
+	cd := filepath.Join(parent, "Fictive.Film.2013.mkv")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cd, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ld := parent + "/local/Fictive.Film.mkv"
+	if err := os.MkdirAll(filepath.Dir(ld), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ld, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cp, local := scan(t, cd), scan(t, ld)
+	fc := fakeOf(t, cp, clientTorrent(t, cp), seeding(local, cp.Total+1<<30))
+	raw, _, ok := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
+	if !ok {
+		t.Fatal("fichier seul seedé par le client : reprise refusée")
+	}
+	if tt, err := torrent.Parse(raw); err != nil || tt.Name != "Fictive.Film.2013.mkv" {
+		t.Fatalf("nom %v %v", tt, err)
+	}
+}

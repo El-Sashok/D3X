@@ -8,8 +8,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/V3x0rV3x/D3X/internal/client"
 	"github.com/V3x0rV3x/D3X/internal/crossseed"
 	"github.com/V3x0rV3x/D3X/internal/maketorrent"
+	"github.com/V3x0rV3x/D3X/internal/names"
+	"github.com/V3x0rV3x/D3X/internal/pathmap"
 	"github.com/V3x0rV3x/D3X/internal/source"
 	"github.com/V3x0rV3x/D3X/internal/torrent"
 )
@@ -212,16 +215,26 @@ func cachedReuse(p *maketorrent.Plan) ([]byte, bool) {
 	return raw, why == ""
 }
 
+// seedsRelease : le client de l, qui voit le dossier parent de la release où
+// place le dit, a-t-il pour contenu de e la release elle-même (le dossier, ou
+// le fichier seul) ? Un sous-dossier, ou le dossier d'enregistrement d'un
+// torrent sans racine, n'est pas la release.
+func seedsRelease(e client.Torrent, dir, name string) bool {
+	return client.SamePath(names.FromDisk(e.ContentPath), crossseed.ClientJoin(dir, name))
+}
+
 // reuseFromClients cherche, dans tous les clients réglés, un torrent des mêmes
 // fichiers que le plan, sous le nom et les chemins qu'il a, où qu'il soit rangé
 // et quel que soit son avancement : les empreintes valent pour toute copie des
-// mêmes fichiers. Seule la taille présélectionne (le dossier peut avoir des
-// annexes en plus). Le premier dont les fichiers s'apparient à ceux du plan, et
-// dont quelques morceaux de chaque fichier se retrouvent sur la source, sert à
-// refaire le .torrent avec ses empreintes et ses noms. Aucune erreur n'est
-// remontée : ok vaut faux, et le journal dit pourquoi, sauf pour un job
-// annulé. progress reçoit le nom du client dont le .torrent est relu, puis les
-// morceaux relus et leur total.
+// mêmes fichiers. Les torrents dont le contenu est le dossier (ou le fichier)
+// de la release, tel que le client le voit, passent d'abord, quelles que soient
+// leur taille et leur nom : le client sait lequel la couvre. Puis la taille
+// présélectionne (le dossier peut avoir des annexes en plus). Le premier dont
+// les fichiers s'apparient à ceux du plan, et dont quelques morceaux de chaque
+// fichier se retrouvent sur la source, sert à refaire le .torrent avec ses
+// empreintes et ses noms. Aucune erreur n'est remontée : ok vaut faux, et le
+// journal dit pourquoi, sauf pour un job annulé. progress reçoit le nom du
+// client dont le .torrent est relu, puis les morceaux relus et leur total.
 func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source, p *maketorrent.Plan, createdBy string, progress func(client string, done, total int)) (raw []byte, pieceLength int64, ok bool) {
 	logf := func(format string, a ...any) {
 		if !errors.Is(ctx.Err(), context.Canceled) {
@@ -236,41 +249,64 @@ func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source
 	}
 	low := p.Total - sideTotal(p)
 	found := false
+	tried := map[string]bool{}
+	try := func(l crossseed.Listed, e client.Torrent, what string) ([]byte, int64, bool) {
+		found = true
+		tried[l.Target.ID+"/"+e.Hash] = true
+		ectx, ecancel := context.WithTimeout(ctx, reuseClientTimeout)
+		b, err := l.Target.Client.Export(ectx, e.Hash)
+		ecancel()
+		if err != nil {
+			logf("export de %s impossible : %v", what, err)
+			return nil, 0, false
+		}
+		t, err := torrent.Parse(b)
+		if err != nil {
+			logf(".torrent de %s illisible : %v", what, err)
+			return nil, 0, false
+		}
+		files, _, why := reusable(p, t)
+		if files == nil {
+			logf("%s ne correspond pas : %s", what, why)
+			return nil, 0, false
+		}
+		q := reusedPlan(p, t, files)
+		if !sameData(ctx, src, t, q.Files, func(done, total int) { progress(l.Target.Name, done, total) }) {
+			logf("%s : les données lues ne correspondent pas à ses empreintes", what)
+			return nil, 0, false
+		}
+		out, err := q.Encode(t.PieceLength, t.Pieces, createdBy)
+		if err != nil {
+			logf("encodage impossible : %v", err)
+			return nil, 0, false
+		}
+		logf("empreintes de %s reprises", what)
+		return out, t.PieceLength, true
+	}
+	parent := src.Dir(p.Root)
+	var entries []string
+	for _, l := range lists {
+		if entries == nil && !pathmap.Covers(parent, l.Target.PathMap) {
+			entries = src.Names(ctx, parent)
+		}
+		dir := place(l.Target, l.List, parent, entries, onMachine(src, l.Target.Host)).dir
+		for _, e := range l.List {
+			if !seedsRelease(e, dir, p.Name) {
+				continue
+			}
+			if out, pl, ok := try(l, e, "torrent qui seede ce dossier "+e.Hash); ok {
+				return out, pl, true
+			}
+		}
+	}
 	for _, l := range lists {
 		for _, e := range l.List {
-			if e.TotalSize < low || e.TotalSize > p.Total {
+			if tried[l.Target.ID+"/"+e.Hash] || e.TotalSize < low || e.TotalSize > p.Total {
 				continue
 			}
-			found = true
-			ectx, ecancel := context.WithTimeout(ctx, reuseClientTimeout)
-			b, err := l.Target.Client.Export(ectx, e.Hash)
-			ecancel()
-			if err != nil {
-				logf("export de %s impossible : %v", e.Hash, err)
-				continue
+			if out, pl, ok := try(l, e, e.Hash); ok {
+				return out, pl, true
 			}
-			t, err := torrent.Parse(b)
-			if err != nil {
-				logf(".torrent de %s illisible : %v", e.Hash, err)
-				continue
-			}
-			files, _, why := reusable(p, t)
-			if files == nil {
-				logf("%s ne correspond pas : %s", e.Hash, why)
-				continue
-			}
-			q := reusedPlan(p, t, files)
-			if !sameData(ctx, src, t, q.Files, func(done, total int) { progress(l.Target.Name, done, total) }) {
-				logf("%s : les données lues ne correspondent pas à ses empreintes", e.Hash)
-				continue
-			}
-			out, err := q.Encode(t.PieceLength, t.Pieces, createdBy)
-			if err != nil {
-				logf("encodage impossible : %v", err)
-				continue
-			}
-			logf("empreintes de %s reprises", e.Hash)
-			return out, t.PieceLength, true
 		}
 	}
 	if !found {

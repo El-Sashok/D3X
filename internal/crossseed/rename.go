@@ -552,3 +552,6 @@ func (e *Engine) addAndRename(ctx context.Context, tg Target, cfg *config.Config
 	e.Watch(tg.ID, key, t.Name, id, hash)
 	return hash, n, nil
 }
+
+// ClientJoin : clientJoin pour les paquets qui lisent les chemins d'un client.
+func ClientJoin(dir, rel string) string { return clientJoin(dir, rel) }
