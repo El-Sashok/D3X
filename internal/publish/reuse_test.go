@@ -1108,6 +1108,26 @@ func TestReuseBusyMessages(t *testing.T) {
 	}
 }
 
+func TestReuseSkipsSeederWithDeselectedFiles(t *testing.T) {
+	_, dir := release(t)
+	m, hashed, fc := busyManager(t, dir, nil)
+	fc.mu.Lock()
+	other := *fc.list["aa11"]
+	other.Hash = "bb22"
+	other.Size = other.TotalSize / 2
+	fc.list["bb22"] = &other
+	fc.mu.Unlock()
+	j, err := m.Start(countHash{n: hashed}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait(t, func() bool { g, _ := m.Get(j.ID); return g.State != StHashing })
+	g, _ := m.Get(j.ID)
+	if !g.Reused || g.FolderBusy || hashed.Load() != 0 {
+		t.Fatalf("un torrent complet seede aussi le dossier : il doit servir (%s, repris %v, occupé %v, %q, %d hachages)", g.State, g.Reused, g.FolderBusy, g.Error, hashed.Load())
+	}
+}
+
 func TestReuseCacheNeedsSeedingTorrent(t *testing.T) {
 	_, dir := release(t)
 	m, _, fc := busyManager(t, dir, nil)

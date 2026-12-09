@@ -244,12 +244,15 @@ func reuseLogf(ctx context.Context, name string) func(format string, a ...any) {
 	}
 }
 
-// seedersOf liste les clients, sans rien exporter, et rend leurs torrents qui
-// seedent la release (le dossier ou le fichier seul, tel que le client le voit),
-// dans l'ordre des clients. Si l'un d'eux est encore en cours (téléchargement,
-// vérification, incomplet, fichiers décochés), busy dit quel client et où il en
-// est : rien ne peut alors en être repris.
+// seedersOf liste les clients, sans rien exporter, et rend leurs torrents
+// complets qui seedent la release (le dossier ou le fichier seul, tel que le
+// client le voit), dans l'ordre des clients. Si l'un d'eux télécharge,
+// vérifie ou est incomplet, busy dit quel client et où il en est : rien ne
+// peut alors en être repris. Un torrent complet sur ses fichiers cochés mais
+// aux autres décochés est seulement écarté, et busy ne le cite que si aucun
+// autre torrent ne seede la release.
 func seedersOf(ctx context.Context, env *crossseed.Env, src source.Source, p *maketorrent.Plan, logf func(string, ...any)) (list []seeder, busy string) {
+	idle := ""
 	lctx, lcancel := context.WithTimeout(ctx, reuseClientTimeout)
 	lists, down := crossseed.ListAll(lctx, env)
 	lcancel()
@@ -267,11 +270,21 @@ func seedersOf(ctx context.Context, env *crossseed.Env, src source.Source, p *ma
 			if !crossseed.SeedsRelease(e, dir, p.Name) {
 				continue
 			}
-			list = append(list, seeder{l.Target, e})
-			if busy == "" {
-				busy = busyText(l.Target.Name, e)
+			why := busyText(l.Target.Name, e)
+			switch {
+			case why == "":
+				list = append(list, seeder{l.Target, e})
+			case e.Checking || e.Downloading || e.Progress < 1:
+				if busy == "" {
+					busy = why
+				}
+			case idle == "":
+				idle = why
 			}
 		}
+	}
+	if busy == "" && len(list) == 0 {
+		busy = idle
 	}
 	return list, busy
 }
