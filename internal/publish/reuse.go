@@ -377,6 +377,34 @@ func (m *Manager) ReuseSeeded(ctx context.Context, id string) (seeds bool, busy 
 	if env == nil {
 		return false, ""
 	}
+	return reuseSeeded(ctx, env, src, plan)
+}
+
+// ReuseSeededAt : ReuseSeeded pour le dossier where, sans publication : il est
+// listé, rien n'est haché. Faux sans reprise réglée ; erreur si la liste des
+// fichiers est illisible.
+func (m *Manager) ReuseSeededAt(parent context.Context, src source.Source, where string) (seeds bool, busy string, err error) {
+	if err := private(src, where); err != nil {
+		return false, "", err
+	}
+	env, err := m.clients()
+	if err != nil {
+		return false, "", err
+	}
+	if !env.Cfg.ReuseClientTorrent {
+		return false, "", nil
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	defer cancel()
+	plan, err := src.Scan(ctx, where, env.Cfg.ExcludeList())
+	if err != nil {
+		return false, "", err
+	}
+	seeds, busy = reuseSeeded(parent, env, src, plan)
+	return seeds, busy, nil
+}
+
+func reuseSeeded(ctx context.Context, env *crossseed.Env, src source.Source, plan *maketorrent.Plan) (bool, string) {
 	list, busy := seedersOf(ctx, env, src, plan, reuseLogf(ctx, plan.Name))
 	return len(list) > 0, busy
 }

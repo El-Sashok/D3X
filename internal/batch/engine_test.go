@@ -37,6 +37,7 @@ type fakeDeps struct {
 	pubDup     func(path string) (*v3x.Match, error)
 	pubGet     func(id string) (*publish.Job, bool)
 	pubReuse   func(id string) (bool, string)
+	pubReuseAt func(path string) (bool, string, error)
 	pubPublish func(id string, fields map[string]string) error
 	context    func() (*Context, error)
 	fiche      func(jobID string, in FicheInput) (*Fiche, error)
@@ -123,6 +124,12 @@ func (d *fakeDeps) PubReuseSeeded(_ context.Context, id string) (bool, string) {
 		return false, ""
 	}
 	return d.pubReuse(id)
+}
+func (d *fakeDeps) PubReuseSeededAt(_ context.Context, _ source.Source, path string) (bool, string, error) {
+	if d.pubReuseAt == nil {
+		return false, "", nil
+	}
+	return d.pubReuseAt(path)
 }
 func (d *fakeDeps) PubCancel(id string) {
 	d.mu.Lock()
@@ -339,7 +346,7 @@ func TestEngineDuplicateBeforeReview(t *testing.T) {
 		case "/r/Serie.COMPLETE", "/r/Enorme", "/r/Logiciel":
 			return &v3x.Match{Kind: "exact", ID: "id" + path, Name: "Fiche"}, nil
 		case "/r/Panne":
-			return nil, errors.New("site muet")
+			return nil, &publish.SearchError{Why: "site muet"}
 		}
 		return nil, nil
 	}

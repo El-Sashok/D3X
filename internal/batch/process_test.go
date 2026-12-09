@@ -1104,3 +1104,74 @@ func TestLotFolderBusyToReview(t *testing.T) {
 		t.Fatalf("%+v", en)
 	}
 }
+
+func TestLotNoHashScanErrorStaysReview(t *testing.T) {
+	d, _ := happy(releases.Entry{Name: "A", Path: "/r/A", Exec: true, Size: 10})
+	d.pubDup = func(string) (*v3x.Match, error) { return nil, errors.New("dossier illisible") }
+	en := run(t, quick(d), Options{}, "/r/A").Entries[0]
+	want := "contient un exécutable : jamais publié par un lot · liste des fichiers illisible : dossier illisible"
+	if en.State != "review" || en.Detail != want {
+		t.Fatalf("%+v", en)
+	}
+}
+
+func TestLotReadyFolderBusyKeepsFiche(t *testing.T) {
+	const busy = "qBittorrent télécharge encore ce dossier (50 %) : attends la fin du téléchargement"
+	d, p := happy(releases.Entry{Name: "X", Path: "/r/X", Video: true, Size: 10})
+	p.make = func(path string) *publish.Job {
+		j := videoJob(path)
+		j.State, j.Error, j.FolderBusy = publish.StError, busy, true
+		return j
+	}
+	d.last = map[string]journal.Event{"/r/X": {Kind: "batch_ready"}}
+	d.prepared = func(key string) (*Prepared, bool) {
+		return &Prepared{Name: "X", Fields: map[string]string{"releaseName": "X", "categoryId": "11"}}, key == "/r/X"
+	}
+	en := run(t, quick(d), Options{}, "/r/X").Entries[0]
+	if en.State != "error" || en.Detail != busy+", puis réessaie" {
+		t.Fatalf("%+v", en)
+	}
+	if len(d.dropped) != 0 {
+		t.Fatalf("fiche gardée retirée : %v", d.dropped)
+	}
+	d.last = map[string]journal.Event{"/r/X": {Kind: d.kinds()["/r/X"], Detail: en.Detail}}
+	e := quick(d)
+	r, err := e.Start(Spec{Dir: "/r", Source: "local", Paths: []string{"/r/X"}, Retry: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Entries[0]; got.State != "ready" || got.Detail != "" {
+		t.Fatalf("« Réessayer » doit rendre la fiche : %+v", got)
+	}
+	waitDone(t, e)
+}
+
+func TestLotSimReadyReuseBusy(t *testing.T) {
+	const busy = "qBittorrent télécharge encore ce dossier (50 %) : attends la fin du téléchargement"
+	for _, c := range []struct {
+		name   string
+		seeds  bool
+		busy   string
+		err    error
+		state  string
+		detail string
+	}{
+		{"aucun torrent ne seede", false, "", nil, "", "serait publiée avec ta fiche : Films ▸ Film · X (2020)"},
+		{"un torrent seede", true, "", nil, "", "serait publiée avec ta fiche : Films ▸ Film · X (2020)" + reuseNote(true)},
+		{"torrent en cours", true, busy, nil, "error", busy + ", puis réessaie"},
+		{"liste illisible", false, "", errors.New("dossier illisible"), "error", "dossier illisible"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d, p := happy(releases.Entry{Name: "X", Path: "/r/X", Video: true, Size: 10})
+			d.last = map[string]journal.Event{"/r/X": {Kind: "batch_ready"}}
+			d.prepared = func(key string) (*Prepared, bool) {
+				return &Prepared{Name: "X", Summary: "Films ▸ Film · X (2020)", Fields: map[string]string{"releaseName": "X"}}, key == "/r/X"
+			}
+			d.pubReuseAt = func(path string) (bool, string, error) { return c.seeds, c.busy, c.err }
+			en := run(t, quick(d), Options{Sim: true}, "/r/X").Entries[0]
+			if p.starts != 0 || en.Detail != c.detail || (c.state != "" && en.State != c.state) {
+				t.Fatalf("%+v, %d démarrages", en, p.starts)
+			}
+		})
+	}
+}

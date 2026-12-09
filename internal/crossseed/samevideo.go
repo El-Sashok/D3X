@@ -393,6 +393,23 @@ func (e *Engine) CanPlaceLinked(tg Target, t *torrent.Torrent, save string, pair
 	return err
 }
 
+// ProbeLinks crée puis retire un lien d'essai vers le premier fichier apparié,
+// dans le dossier de liens de tg : l'erreur (un *LinkError) dit pourquoi
+// PlaceLinked échouerait (autre disque, droit d'écriture). Le lien d'essai est
+// retiré aussitôt, le fichier d'origine n'est pas touché.
+func (e *Engine) ProbeLinks(ctx context.Context, tg Target, link Linker, t *torrent.Torrent, save string, pairs []client.Rename) error {
+	dir, lp, err := linkedPairs(tg, t, save, pairs, nil)
+	if err != nil || len(lp) == 0 {
+		return err
+	}
+	probe := []links.Pair{{Src: lp[0].Src, Dst: clientJoin(dir, ".d3x-essai"), Size: lp[0].Size}}
+	if err := link(ctx, tg.PathMap, dir, probe, false); err != nil {
+		return &LinkError{Reason: "liens : " + err.Error(), Err: err}
+	}
+	_ = link(context.Background(), tg.PathMap, dir, probe, true)
+	return nil
+}
+
 // PlaceOnCopy pose le .torrent t sur une copie locale aux noms éventuellement
 // différents : save est le dossier (vu par le client) qui la contient, local
 // ses fichiers (chemins relatifs à save), self son emplacement dans le client

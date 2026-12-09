@@ -257,10 +257,14 @@ func (m *Manager) Start(src source.Source, where string) (*Job, error) {
 	return m.StartCtx(context.Background(), src, where)
 }
 
-// matchPlan : la release de V3X qui a les mêmes fichiers (ou les mêmes tailles
-// au-delà de 100 Mio), Kind « gone » si sa fiche est retirée.
+// SearchError : la recherche de doublon sur V3X n'a pas répondu.
+type SearchError struct{ Why string }
+
+func (e *SearchError) Error() string { return e.Why }
+
 // Duplicate : le doublon sur V3X de la release, sans créer de job ni hacher.
-// Une fiche retirée n'est pas un doublon.
+// Une fiche retirée n'est pas un doublon. Une recherche sans réponse rend une
+// *SearchError, toute autre erreur vient de la liste des fichiers.
 func (m *Manager) Duplicate(parent context.Context, src source.Source, where string) (*v3x.Match, error) {
 	if err := private(src, where); err != nil {
 		return nil, err
@@ -277,7 +281,7 @@ func (m *Manager) Duplicate(parent context.Context, src source.Source, where str
 	}
 	d, _, why := findDuplicate(parent, env.V3X, plan.ContentHash, plan.SizeHash, plan.Total)
 	if why != "" {
-		return nil, errors.New(why)
+		return nil, &SearchError{Why: why}
 	}
 	return d, nil
 }
@@ -735,7 +739,8 @@ func copyPairs(tt *torrent.Torrent, local []torrent.File) ([]client.Rename, erro
 
 // placeable refuse, avant l'envoi à V3X, un .torrent repris que seedOnCopy ne
 // saurait poser sur le dossier : mêmes stratégies, rien n'est ajouté au client.
-// Un client dont la liste est illisible laisse passer, comme clientSees.
+// Par liens, un lien d'essai doit réussir, sinon le repli par renommage doit
+// être possible. Un client dont la liste est illisible laisse passer, comme clientSees.
 func (m *Manager) placeable(ctx context.Context, t crossseed.Target, cfg *config.Config, tt *torrent.Torrent, clientDir, self string, local []torrent.File, viaLinks bool) error {
 	pairs, err := copyPairs(tt, local)
 	if err != nil {
@@ -748,6 +753,9 @@ func (m *Manager) placeable(ctx context.Context, t crossseed.Target, cfg *config
 	link, _ := m.copyLinker(cfg, t, viaLinks)
 	if link != nil {
 		err := m.engine.CanPlaceLinked(t, tt, clientDir, pairs, list)
+		if err == nil {
+			err = m.engine.ProbeLinks(ctx, t, link, tt, clientDir, pairs)
+		}
 		var le *crossseed.LinkError
 		if err == nil || !errors.As(err, &le) {
 			return nil
@@ -761,18 +769,12 @@ func (m *Manager) placeable(ctx context.Context, t crossseed.Target, cfg *config
 
 // seedOnCopy pose le .torrent sur le dossier local dont les noms diffèrent des
 // siens (.torrent repris d'un client) : par liens si viaLinks (liens impossibles :
-// repli sur les noms ajustés dans le client, raison dans LinksNote), rien ne
-// bouge sur le disque, le détail
-// est gardé dans PlaceNote. Renvoie l'erreur de l'ajout, ErrInClient comprise.
+// repli sur les noms ajustés dans le client, raison dans LinksNote). Rien ne
+// bouge sur le disque, le détail est gardé dans PlaceNote. Renvoie l'erreur de l'ajout, ErrInClient comprise.
 func (m *Manager) seedOnCopy(ctx context.Context, j *Job, t crossseed.Target, cfg *config.Config, key, id string, raw []byte, tt *torrent.Torrent, clientDir, self string, local []torrent.File, viaLinks bool) error {
 	pairs, err := copyPairs(tt, local)
 	if err != nil {
 		return err
-	}
-	if clientDir != "" {
-		if unseen := crossseed.UnseenFiles(ctx, t.Client, clientDir, local); unseen != "" {
-			return crossseed.UnseenError(unseen, t.Name)
-		}
 	}
 	list, err := t.Client.List(ctx, nil)
 	if err != nil {
@@ -791,7 +793,15 @@ func (m *Manager) seedOnCopy(ctx context.Context, j *Job, t crossseed.Target, cf
 		}
 	}
 	if !linked {
-		_, detail, err = m.engine.PlaceOnCopy(ctx, t, cfg, nil, key, id, raw, tt, clientDir, self, local, pairs, nil, list)
+		err = nil
+		if clientDir != "" {
+			if unseen := crossseed.UnseenFiles(ctx, t.Client, clientDir, local); unseen != "" {
+				err = crossseed.UnseenError(unseen, t.Name)
+			}
+		}
+		if err == nil {
+			_, detail, err = m.engine.PlaceOnCopy(ctx, t, cfg, nil, key, id, raw, tt, clientDir, self, local, pairs, nil, list)
+		}
 	}
 	if err != nil {
 		via, detail = "", ""

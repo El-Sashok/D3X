@@ -2,6 +2,7 @@ package publish
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -11,7 +12,9 @@ import (
 	"github.com/V3x0rV3x/D3X/internal/client"
 	"github.com/V3x0rV3x/D3X/internal/config"
 	"github.com/V3x0rV3x/D3X/internal/crossseed"
+	"github.com/V3x0rV3x/D3X/internal/links"
 	"github.com/V3x0rV3x/D3X/internal/maketorrent"
+	"github.com/V3x0rV3x/D3X/internal/pathmap"
 	"github.com/V3x0rV3x/D3X/internal/qbit"
 )
 
@@ -250,4 +253,83 @@ func TestPlaceableSameRootRenamedFile(t *testing.T) {
 	if len(fc.renames) != 1 || j.SeedVia != "copy" {
 		t.Fatalf("renommages %v, via %q", fc.renames, j.SeedVia)
 	}
+}
+
+func TestSeedOnCopyLinksSkipOriginCheck(t *testing.T) {
+	parent, p, raw := renamedRelease(t, false)
+	liens := linksDir(t, parent)
+	fc := newFakeClient(t)
+	fc.listing = map[string][]string{parent: {filepath.Join(parent, "Autre")}}
+	q, err := client.New(client.Options{URL: fc.srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tg := crossseed.Target{ID: "c1", Name: "qBittorrent", Client: q, LinksDir: liens}
+	clients := linksEnv(newFakeSite(t), tg)
+	eng := crossseed.New(clients)
+	eng.SetLinker(realLinker)
+	m := New(clients, eng, "test")
+	cfg := config.Defaults()
+	cfg.Links = config.Links{On: true, Publish: true}
+	j := &Job{ID: "j1", plan: p, ClientDir: parent, Client: "c1", Links: true, LinksDir: liens, Reused: true}
+	if err := m.seed(context.Background(), j, tg, cfg, "pub:j1", "id1", raw); err != nil {
+		t.Fatalf("le client lit le dossier de liens, pas l'origine : %v", err)
+	}
+	if j.SeedVia != "links" {
+		t.Fatalf("via %q, note %q", j.SeedVia, j.LinksNote)
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if fc.added["savepath"] != liens {
+		t.Fatalf("ajout %v", fc.added)
+	}
+}
+
+func TestPlaceableLinksNeedsFallbackOrProbe(t *testing.T) {
+	failing := func(context.Context, []pathmap.Rule, string, []links.Pair, bool) error {
+		return errors.New("lien impossible : cross-device")
+	}
+	run := func(t *testing.T, link crossseed.Linker, rename bool) (error, string) {
+		parent, p, raw := renamedRelease(t, false)
+		liens := linksDir(t, parent)
+		fc := newFakeClient(t)
+		fc.listing = map[string][]string{parent: {filepath.Join(parent, p.Name)}}
+		q, err := client.New(client.Options{URL: fc.srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c client.Client = q
+		if !rename {
+			c = noRename{q}
+		}
+		tg := crossseed.Target{ID: "c1", Name: "Fictif", Client: c, LinksDir: liens}
+		clients := linksEnv(newFakeSite(t), tg)
+		eng := crossseed.New(clients)
+		eng.SetLinker(link)
+		m := New(clients, eng, "test")
+		cfg := config.Defaults()
+		cfg.Links = config.Links{On: true, Publish: true}
+		tt, local := renamedOf(p, raw)
+		return m.placeable(context.Background(), tg, cfg, tt, parent, crossseed.ClientJoin(parent, p.Name), local, true), liens
+	}
+	t.Run("liens impossibles, client sans renommage", func(t *testing.T) {
+		err, _ := run(t, failing, false)
+		if err == nil || !strings.Contains(err.Error(), "rien n'est envoyé") {
+			t.Fatalf("le seed échouerait après l'envoi : %v", err)
+		}
+	})
+	t.Run("liens impossibles, repli par renommage", func(t *testing.T) {
+		if err, _ := run(t, failing, true); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("liens possibles, client sans renommage", func(t *testing.T) {
+		err, liens := run(t, realLinker, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ents, _ := os.ReadDir(liens); len(ents) != 0 {
+			t.Fatalf("l'essai a laissé %v dans le dossier de liens", ents)
+		}
+	})
 }

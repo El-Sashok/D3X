@@ -3,6 +3,7 @@ package publish
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -57,6 +58,10 @@ func TestDuplicate(t *testing.T) {
 			d, err := m.Duplicate(context.Background(), source.Local{}, dir)
 			if (err != nil) != c.fails {
 				t.Fatalf("erreur %v", err)
+			}
+			var se *SearchError
+			if c.fails && !errors.As(err, &se) {
+				t.Fatalf("la recherche sans réponse doit être une *SearchError : %T", err)
 			}
 			if got := ""; d != nil {
 				got = d.Kind
