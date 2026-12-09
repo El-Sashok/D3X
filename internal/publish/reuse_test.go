@@ -166,12 +166,11 @@ func reuseManager(t *testing.T, reuse bool, s reuseSetup, build func(t *testing.
 		t.Fatal(err)
 	}
 	wait(t, func() bool { g, _ := m.Get(j.ID); return g.State == StReady || g.State == StError })
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if j.State != StReady || j.Error != "" {
-		t.Fatalf("état %s, erreur %q", j.State, j.Error)
+	g, _ := m.Get(j.ID)
+	if g.State != StReady || g.Error != "" {
+		t.Fatalf("état %s, erreur %q", g.State, g.Error)
 	}
-	return m, j
+	return m, g
 }
 
 func TestReusable(t *testing.T) {
@@ -298,11 +297,11 @@ func TestReuseFromClientsOtherFileOrder(t *testing.T) {
 	q := *p
 	q.Files = []maketorrent.Entry{p.Files[1], p.Files[0]}
 	c := clientOf(t, p, clientTorrent(t, &q), nil)
-	raw, _, ok, _ := reuseFromClients(context.Background(), envOfClient(c), source.Local{}, p, "test", noProgress)
-	if !ok {
+	r, _ := reuseFromClients(context.Background(), envOfClient(c), source.Local{}, p, "test", noProgress)
+	if r == nil {
 		t.Fatal("mêmes fichiers dans un autre ordre : reprise refusée")
 	}
-	tt, err := torrent.Parse(raw)
+	tt, err := torrent.Parse(r.Raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +322,7 @@ func TestReuseFromClientsCanceledIsSilent(t *testing.T) {
 	defer log.SetOutput(os.Stderr)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, ok, _ := reuseFromClients(ctx, envOfClient(c), source.Local{}, p, "test", noProgress); ok {
+	if r, _ := reuseFromClients(ctx, envOfClient(c), source.Local{}, p, "test", noProgress); r != nil {
 		t.Fatal("job annulé : pas de reprise")
 	}
 	if out.Len() != 0 {
@@ -340,7 +339,7 @@ func TestReuseFromClientsDeadlineIsLogged(t *testing.T) {
 	defer log.SetOutput(os.Stderr)
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	if _, _, ok, _ := reuseFromClients(ctx, envOfClient(c), source.Local{}, p, "test", noProgress); ok {
+	if r, _ := reuseFromClients(ctx, envOfClient(c), source.Local{}, p, "test", noProgress); r != nil {
 		t.Fatal("délai dépassé : pas de reprise")
 	}
 	if out.Len() == 0 {
@@ -416,7 +415,7 @@ func TestReuseSlowDiskNotCut(t *testing.T) {
 	c := clientOf(t, p, clientTorrent(t, p), nil)
 	src := slowSource{delay: 40 * time.Millisecond}
 	start := time.Now()
-	if _, _, ok, _ := reuseFromClients(context.Background(), envOfClient(c), src, p, "test", noProgress); !ok {
+	if r, _ := reuseFromClients(context.Background(), envOfClient(c), src, p, "test", noProgress); r == nil {
 		t.Fatal("une relecture plus lente que le délai des clients ne doit pas être coupée")
 	}
 	if time.Since(start) <= reuseClientTimeout {
@@ -456,13 +455,13 @@ func isolate(t *testing.T) string {
 }
 
 // reuseRun : le client garde le .torrent de clientDir, on reprend pour localDir.
-func reuseRun(t *testing.T, clientDir, localDir string) (raw []byte, local *maketorrent.Plan, ok bool) {
+func reuseRun(t *testing.T, clientDir, localDir string) (r *reuse, local *maketorrent.Plan) {
 	t.Helper()
 	cp := scan(t, clientDir)
 	local = scan(t, localDir)
 	c := clientOf(t, cp, clientTorrent(t, cp), seeding(local, cp.Total))
-	raw, _, ok, _ = reuseFromClients(context.Background(), envOfClient(c), source.Local{}, local, "test", noProgress)
-	return raw, local, ok
+	r, _ = reuseFromClients(context.Background(), envOfClient(c), source.Local{}, local, "test", noProgress)
+	return r, local
 }
 
 func TestReuseRenamedRoot(t *testing.T) {
@@ -470,18 +469,18 @@ func TestReuseRenamedRoot(t *testing.T) {
 	files := map[string][]byte{"Fictive.Show.S01E01.mkv": randBytes(1, 1<<20), "Fictive.Show.S01E02.mkv": randBytes(2, 1<<20+7)}
 	cd := mkRelease(t, parent, "Fictive.Show.2011.S01.1080p-D3X", files)
 	ld := mkRelease(t, parent+"/local", "Fictive.Show.S01.1080p-D3X", files)
-	raw, local, ok := reuseRun(t, cd, ld)
-	if !ok {
+	r, _ := reuseRun(t, cd, ld)
+	if r == nil {
 		t.Fatal("même contenu sous un autre nom de dossier : reprise refusée")
 	}
-	tt, err := torrent.Parse(raw)
+	tt, err := torrent.Parse(r.Raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if tt.Name != "Fictive.Show.2011.S01.1080p-D3X" {
 		t.Fatalf("le .torrent doit garder le nom du client : %q", tt.Name)
 	}
-	name, skipped := reuseDiff(raw, local)
+	name, skipped := r.Name, r.Skipped
 	if name != tt.Name || len(skipped) != 0 {
 		t.Fatalf("nom %q, ignorés %v", name, skipped)
 	}
@@ -492,11 +491,11 @@ func TestReuseRenamedFiles(t *testing.T) {
 	a, b := randBytes(1, 1<<20), randBytes(2, 1<<20+7)
 	cd := mkRelease(t, parent, "Fictive.Show.S01.1080p-D3X", map[string][]byte{"Fictive.Show.S01E01.mkv": a, "Fictive.Show.S01E02.mkv": b})
 	ld := mkRelease(t, parent+"/local", "Fictive.Show.S01.1080p-D3X", map[string][]byte{"Ep1.mkv": a, "Sub/Ep2.mkv": b})
-	raw, local, ok := reuseRun(t, cd, ld)
-	if !ok {
+	r, _ := reuseRun(t, cd, ld)
+	if r == nil {
 		t.Fatal("fichiers renommés de tailles distinctes : reprise refusée")
 	}
-	tt, err := torrent.Parse(raw)
+	tt, err := torrent.Parse(r.Raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,8 +507,8 @@ func TestReuseRenamedFiles(t *testing.T) {
 	if len(got) != 2 || got[tt.Name+"/Fictive.Show.S01E01.mkv"] != want[tt.Name+"/Fictive.Show.S01E01.mkv"] || got[tt.Name+"/Fictive.Show.S01E02.mkv"] != want[tt.Name+"/Fictive.Show.S01E02.mkv"] {
 		t.Fatalf("chemins du client attendus, reçu %v", got)
 	}
-	if name, skipped := reuseDiff(raw, local); name != "" || len(skipped) != 0 {
-		t.Fatalf("nom %q, ignorés %v", name, skipped)
+	if r.Name != "" || len(r.Skipped) != 0 {
+		t.Fatalf("nom %q, ignorés %v", r.Name, r.Skipped)
 	}
 }
 
@@ -519,18 +518,18 @@ func TestReuseExtraAnnexIgnored(t *testing.T) {
 	cd := mkRelease(t, parent, "Fictive.Show.2011.S01.1080p-D3X", files)
 	withNfo := map[string][]byte{"Fictive.Show.S01E01.mkv": files["Fictive.Show.S01E01.mkv"], "Fictive.Show.S01E02.mkv": files["Fictive.Show.S01E02.mkv"], "Fictive.Show.S01.nfo": []byte("fait main")}
 	ld := mkRelease(t, parent+"/local", "Fictive.Show.S01.1080p-D3X", withNfo)
-	raw, local, ok := reuseRun(t, cd, ld)
-	if !ok {
+	r, _ := reuseRun(t, cd, ld)
+	if r == nil {
 		t.Fatal("un .nfo en plus : reprise refusée")
 	}
-	tt, err := torrent.Parse(raw)
+	tt, err := torrent.Parse(r.Raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(tt.Files) != 2 {
 		t.Fatalf("le .nfo ne doit pas être dans le .torrent : %+v", tt.Files)
 	}
-	_, skipped := reuseDiff(raw, local)
+	skipped := r.Skipped
 	if len(skipped) != 1 || skipped[0] != "Fictive.Show.S01.nfo" {
 		t.Fatalf("ignorés %v", skipped)
 	}
@@ -541,11 +540,11 @@ func TestReuseSameSizeSwapped(t *testing.T) {
 	x, y := randBytes(1, 3<<20), randBytes(2, 3<<20)
 	cd := mkRelease(t, parent, "Fictive.Show.S01.1080p-D3X", map[string][]byte{"Fictive.Show.S01E01.mkv": x, "Fictive.Show.S01E02.mkv": y})
 	ld := mkRelease(t, parent+"/local", "Fictive.Show.S01.1080p-D3X", map[string][]byte{"Fictive.Show.S01E01.mkv": y, "Fictive.Show.S01E02.mkv": x})
-	raw, _, ok := reuseRun(t, cd, ld)
-	if !ok {
+	r, _ := reuseRun(t, cd, ld)
+	if r == nil {
 		return
 	}
-	tt, err := torrent.Parse(raw)
+	tt, err := torrent.Parse(r.Raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -692,7 +691,7 @@ func TestReuseNonUTF8Refused(t *testing.T) {
 			var out bytes.Buffer
 			log.SetOutput(&out)
 			defer log.SetOutput(os.Stderr)
-			if _, _, ok := reuseRun(t, cd, ld); ok {
+			if r, _ := reuseRun(t, cd, ld); r != nil {
 				t.Fatal("nom du .torrent du client altéré par la lecture : pas de reprise")
 			}
 			if !strings.Contains(out.String(), "UTF-8") {
@@ -702,8 +701,8 @@ func TestReuseNonUTF8Refused(t *testing.T) {
 	}
 }
 
-// seeding : le client seede ce plan local : même contenu que le dossier, sous
-// un autre nom, avec une taille que la fenêtre de taille ne retient pas.
+// seeding : le client seede ce plan local : son torrent a le contenu du dossier,
+// sous un autre nom.
 func seeding(local *maketorrent.Plan, total int64) func(e *qbit.Torrent) {
 	return func(e *qbit.Torrent) {
 		e.ContentPath, e.SavePath, e.Size, e.TotalSize = local.Root, filepath.Dir(local.Root), total, total
@@ -718,11 +717,11 @@ func TestReuseByContentPath(t *testing.T) {
 	cp, local := scan(t, cd), scan(t, ld)
 	fc := fakeOf(t, cp, clientTorrent(t, cp), seeding(local, cp.Total+1<<30))
 	fc.list["bb22"] = &fakeEnt{Torrent: qbit.Torrent{Hash: "bb22", Name: "Autre", State: "stoppedUP", Progress: 1, Size: local.Total, TotalSize: local.Total, ContentPath: "/Autre/Autre", SavePath: "/Autre"}, raw: []byte("pas un torrent")}
-	raw, _, ok, _ := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
-	if !ok {
+	r, _ := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
+	if r == nil {
 		t.Fatal("torrent qui seede le dossier, de taille hors fenêtre : reprise refusée")
 	}
-	tt, err := torrent.Parse(raw)
+	tt, err := torrent.Parse(r.Raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -746,8 +745,8 @@ func TestReuseByContentPathMismatchFallsBack(t *testing.T) {
 	var out bytes.Buffer
 	log.SetOutput(&out)
 	defer log.SetOutput(os.Stderr)
-	raw, _, ok, _ := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
-	if ok || raw != nil {
+	r, _ := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
+	if r != nil {
 		t.Fatal("le torrent du dossier ne correspond pas : pas de reprise, un autre torrent de même taille n'est pas candidat")
 	}
 	if !strings.Contains(out.String(), "torrent qui seede ce dossier aa11 ne correspond pas") {
@@ -770,7 +769,7 @@ func TestReuseSubfolderTorrentNotWhole(t *testing.T) {
 	var out bytes.Buffer
 	log.SetOutput(&out)
 	defer log.SetOutput(os.Stderr)
-	if _, _, ok, _ := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress); ok {
+	if r, _ := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress); r != nil {
 		t.Fatal("un torrent qui seede un sous-dossier ne couvre pas la release")
 	}
 	if fc.exports != 0 || strings.Contains(out.String(), "torrent qui seede ce dossier") {
@@ -797,11 +796,11 @@ func TestReuseSingleFileByContentPath(t *testing.T) {
 	}
 	cp, local := scan(t, cd), scan(t, ld)
 	fc := fakeOf(t, cp, clientTorrent(t, cp), seeding(local, cp.Total+1<<30))
-	raw, _, ok, _ := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
-	if !ok {
+	r, _ := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
+	if r == nil {
 		t.Fatal("fichier seul seedé par le client : reprise refusée")
 	}
-	if tt, err := torrent.Parse(raw); err != nil || tt.Name != "Fictive.Film.2013.mkv" {
+	if tt, err := torrent.Parse(r.Raw); err != nil || tt.Name != "Fictive.Film.2013.mkv" {
 		t.Fatalf("nom %v %v", tt, err)
 	}
 }
@@ -968,40 +967,6 @@ func (s countHash) Hash(ctx context.Context, p *maketorrent.Plan, ex []string, b
 }
 
 func TestReuseRefusedWhileFolderIncomplete(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		mut  func(e *qbit.Torrent)
-		pct  string
-	}{
-		{"progression partielle", func(e *qbit.Torrent) { e.Progress = 0.5 }, "(50 %)"},
-		{"en téléchargement", func(e *qbit.Torrent) { e.State = "downloading" }, ""},
-		{"en vérification", func(e *qbit.Torrent) { e.State = "checkingUP" }, ""},
-		{"fichiers désélectionnés", func(e *qbit.Torrent) { e.Size = e.TotalSize / 2 }, "(50 %)"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			_, dir := release(t)
-			p := scan(t, dir)
-			target := crossseed.Target{ID: "c1", Name: "qBittorrent", Client: clientOf(t, p, clientTorrent(t, p), c.mut)}
-			clients := envWith(newFakeSite(t), func(c *config.Config) { c.ReuseClientTorrent = true }, target)
-			m := New(clients, crossseed.New(clients), "test")
-			var hashed atomic.Int32
-			j, err := m.Start(countHash{n: &hashed}, dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wait(t, func() bool { g, _ := m.Get(j.ID); return g.State != StHashing })
-			g, _ := m.Get(j.ID)
-			if g.State != StError || !g.FolderBusy || g.Reused {
-				t.Fatalf("état %s, occupé %v, repris %v : le job doit s'arrêter en erreur", g.State, g.FolderBusy, g.Reused)
-			}
-			if want := "qBittorrent télécharge encore ce dossier " + c.pct; !strings.Contains(g.Error, want) || !strings.Contains(g.Error, "attends la fin du téléchargement") {
-				t.Fatalf("erreur %q, attendu %q", g.Error, want)
-			}
-			if hashed.Load() != 0 {
-				t.Fatal("le dossier ne doit pas être haché")
-			}
-		})
-	}
 	t.Run("un autre client complet ne l'efface pas", func(t *testing.T) {
 		parent := isolate(t)
 		a := randBytes(1, 1<<20)
@@ -1016,7 +981,7 @@ func TestReuseRefusedWhileFolderIncomplete(t *testing.T) {
 			{ID: "c2", Name: "Autre", Client: clientFor(t, fakeOf(t, cp, clientTorrent(t, cp), seeding(local, cp.Total)))},
 			{ID: "c1", Name: "qBittorrent", Client: clientFor(t, partial)},
 		}}
-		if _, _, ok, _ := reuseFromClients(context.Background(), env, source.Local{}, local, "test", noProgress); ok {
+		if r, _ := reuseFromClients(context.Background(), env, source.Local{}, local, "test", noProgress); r != nil {
 			t.Fatal("un torrent du dossier est incomplet : pas de reprise, quel que soit l'ordre des clients")
 		}
 	})
@@ -1032,15 +997,15 @@ func TestReuseSeedingTorrentIgnoresAnyExtra(t *testing.T) {
 	var out bytes.Buffer
 	log.SetOutput(&out)
 	defer log.SetOutput(os.Stderr)
-	raw, _, ok, _ := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
-	if !ok {
+	r, _ := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress)
+	if r == nil {
 		t.Fatal("le torrent qui seede le dossier fait foi : reprise refusée")
 	}
-	tt, err := torrent.Parse(raw)
+	tt, err := torrent.Parse(r.Raw)
 	if err != nil || len(tt.Files) != 1 {
 		t.Fatalf("le .torrent garde les fichiers du client : %v %+v", err, tt)
 	}
-	_, skipped := reuseDiff(raw, local)
+	skipped := r.Skipped
 	if len(skipped) != 2 || !strings.Contains(out.String(), "laissés hors du .torrent : ") || !strings.Contains(out.String(), "Bonus.mkv") || !strings.Contains(out.String(), "Fictive.Show.fr.srt") {
 		t.Fatalf("ignorés %v, journal %q", skipped, out.String())
 	}
@@ -1056,10 +1021,159 @@ func TestReuseOtherFolderNotCandidate(t *testing.T) {
 	var out bytes.Buffer
 	log.SetOutput(&out)
 	defer log.SetOutput(os.Stderr)
-	if _, _, ok, busy := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress); ok || busy != "" {
+	if r, busy := reuseFromClients(context.Background(), envOfClient(clientFor(t, fc)), source.Local{}, local, "test", noProgress); r != nil || busy != "" {
 		t.Fatal("un torrent des mêmes fichiers, rangé dans un autre dossier, n'est pas candidat")
 	}
 	if fc.exports != 0 || !strings.Contains(out.String(), "aucun torrent de tes clients ne seede ce dossier : hachage complet") {
 		t.Fatalf("%d exports, journal %q", fc.exports, out.String())
+	}
+}
+
+func TestStartReturnsCopy(t *testing.T) {
+	_, dir := release(t)
+	m, _, _ := busyManager(t, dir, nil)
+	j, err := m.Start(source.Local{}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	live := m.jobs[j.ID]
+	m.mu.Unlock()
+	if live == nil || j == live {
+		t.Fatal("Start doit rendre une copie : le job vivant est écrit par le hachage")
+	}
+	j.Name = "Autre"
+	wait(t, func() bool { g, _ := m.Get(j.ID); return g.State != StHashing })
+	if g, _ := m.Get(j.ID); g.Name == "Autre" {
+		t.Fatal("la copie rendue par Start ne doit pas écrire dans le job vivant")
+	}
+}
+
+func TestReuseFicheName(t *testing.T) {
+	parent, dir := release(t)
+	m, _, tt := renamedManager(t, dir, parent, newFakeSite(t))
+	j := startReused(t, m, dir)
+	d, ok := m.Download(j.ID)
+	if !ok || d.Name != tt.Name || d.Name == j.Name {
+		t.Fatalf("la fiche doit porter le nom racine du .torrent repris : %q (dossier %q, .torrent %q)", d.Name, j.Name, tt.Name)
+	}
+	m2, j2 := reuseManager(t, false, reuseSetup{}, clientTorrent)
+	if d, ok := m2.Download(j2.ID); !ok || d.Name != j2.Name {
+		t.Fatalf("sans reprise, la fiche garde le nom du dossier : %q", d.Name)
+	}
+}
+
+func TestReuseKeepsFirstDupError(t *testing.T) {
+	exact := v3x.Match{Kind: "exact", ID: "bbbbbbbb-0000-4000-8000-000000000002", Name: "Autre.Nom.2024.1080p-D3X"}
+	for _, c := range []struct {
+		name   string
+		second func(w http.ResponseWriter)
+		dup    bool
+	}{
+		{"seconde vide", func(w http.ResponseWriter) { matchJSON(w, nil) }, false},
+		{"seconde en échec", func(w http.ResponseWriter) { w.WriteHeader(http.StatusInternalServerError) }, false},
+		{"seconde trouve un doublon", func(w http.ResponseWriter) { matchJSON(w, exact) }, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			parent, dir := release(t)
+			var want string
+			site := matchSite(t, func(w http.ResponseWriter, r *http.Request, hash string) {
+				if hash == want {
+					c.second(w)
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			})
+			m, _, tt := renamedManager(t, dir, parent, site)
+			want = tt.ContentHash
+			j := startReused(t, m, dir)
+			if j.DupError == "" || (j.Duplicate != nil) != c.dup {
+				t.Fatalf("la signature du dossier n'a jamais été vérifiée : erreur %q, doublon %+v", j.DupError, j.Duplicate)
+			}
+		})
+	}
+}
+
+// busyManager : un gestionnaire dont le client garde le .torrent de la release
+// dans l'état que règle mut, avec une source qui compte les hachages.
+func busyManager(t *testing.T, dir string, mut func(e *qbit.Torrent)) (*Manager, *atomic.Int32, *fakeClient) {
+	t.Helper()
+	p := scan(t, dir)
+	fc := fakeOf(t, p, clientTorrent(t, p), mut)
+	target := crossseed.Target{ID: "c1", Name: "qBittorrent", Client: clientFor(t, fc)}
+	clients := envWith(newFakeSite(t), func(c *config.Config) { c.ReuseClientTorrent = true }, target)
+	return New(clients, crossseed.New(clients), "test"), new(atomic.Int32), fc
+}
+
+func TestReuseBusyMessages(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		mut  func(e *qbit.Torrent)
+		want string
+	}{
+		{"en téléchargement", func(e *qbit.Torrent) { e.State, e.Progress = "downloading", 0.5 }, "qBittorrent télécharge encore ce dossier (50 %) : attends la fin du téléchargement"},
+		{"en vérification", func(e *qbit.Torrent) { e.State, e.Progress = "checkingUP", 0.5 }, "qBittorrent vérifie ce dossier : attends la fin de la vérification"},
+		{"arrêté incomplet", func(e *qbit.Torrent) { e.State, e.Progress = "stoppedDL", 0.5 }, "le torrent de qBittorrent qui seede ce dossier est incomplet (50 %) et arrêté : termine-le ou retire-le"},
+		{"fichiers décochés", func(e *qbit.Torrent) { e.Size = e.TotalSize / 2 }, "des fichiers du torrent de qBittorrent qui seede ce dossier sont décochés : coche-les et laisse-le finir"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, dir := release(t)
+			m, hashed, _ := busyManager(t, dir, c.mut)
+			j, err := m.Start(countHash{n: hashed}, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wait(t, func() bool { g, _ := m.Get(j.ID); return g.State != StHashing })
+			g, _ := m.Get(j.ID)
+			if g.State != StError || !g.FolderBusy || g.Error != c.want || hashed.Load() != 0 {
+				t.Fatalf("état %s, occupé %v, erreur %q, %d hachages, attendu %q", g.State, g.FolderBusy, g.Error, hashed.Load(), c.want)
+			}
+		})
+	}
+}
+
+func TestReuseCacheNeedsSeedingTorrent(t *testing.T) {
+	_, dir := release(t)
+	m, _, fc := busyManager(t, dir, nil)
+	start := func() *Job {
+		t.Helper()
+		j, err := m.Start(source.Local{}, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wait(t, func() bool { g, _ := m.Get(j.ID); return g.State != StHashing })
+		g, _ := m.Get(j.ID)
+		return g
+	}
+	exports := func() int {
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		return fc.exports
+	}
+	if g := start(); !g.Reused {
+		t.Fatalf("première reprise : %s %q", g.State, g.Error)
+	}
+	first := exports()
+	fc.mu.Lock()
+	e := fc.list["aa11"]
+	delete(fc.list, "aa11")
+	e.Hash = "bb22"
+	fc.list["bb22"] = e
+	fc.mu.Unlock()
+	if g := start(); !g.Reused || exports() == first {
+		t.Fatalf("un autre torrent seede le dossier : le cache ne vaut plus (repris %v, %d exports après %d)", g.Reused, exports(), first)
+	}
+	fc.mu.Lock()
+	e.Progress = 0.5
+	fc.mu.Unlock()
+	if g := start(); g.State != StError || !g.FolderBusy {
+		t.Fatalf("torrent incomplet : le cache ne doit pas passer outre (%s, occupé %v)", g.State, g.FolderBusy)
+	}
+	fc.mu.Lock()
+	delete(fc.list, "bb22")
+	fc.mu.Unlock()
+	before := exports()
+	if g := start(); g.Reused || g.State != StReady || exports() != before {
+		t.Fatalf("aucun torrent ne seede le dossier : hachage normal (repris %v, %s)", g.Reused, g.State)
 	}
 }

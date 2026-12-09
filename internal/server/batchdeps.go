@@ -62,8 +62,11 @@ func (d batchDeps) PubStart(ctx context.Context, src source.Source, path string)
 	return d.s.pub.StartCtx(ctx, src, path)
 }
 func (d batchDeps) PubGet(id string) (*publish.Job, bool) { return d.s.pub.Get(id) }
-func (d batchDeps) PubCancel(id string)                   { d.s.pub.Cancel(id) }
-func (d batchDeps) PubSetLinks(id string, on bool) error  { return d.s.pub.SetLinks(id, on) }
+func (d batchDeps) PubReuseSeeded(ctx context.Context, id string) (bool, string) {
+	return d.s.pub.ReuseSeeded(ctx, id)
+}
+func (d batchDeps) PubCancel(id string)                  { d.s.pub.Cancel(id) }
+func (d batchDeps) PubSetLinks(id string, on bool) error { return d.s.pub.SetLinks(id, on) }
 func (d batchDeps) PubPublish(ctx context.Context, id string, fields map[string]string) error {
 	f := publishFields(fields)
 	// Même garde que la route /ui/pub/{id}/publish, que le lot n'emprunte pas,

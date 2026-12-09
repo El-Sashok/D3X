@@ -178,3 +178,45 @@ func TestSeedExistingByLinks(t *testing.T) {
 		t.Fatalf("ajout au client : %v", fc.added)
 	}
 }
+
+func TestSeedExistingAfterReuse(t *testing.T) {
+	parent, dir := release(t)
+	onV3X, _ := v3xTorrentOf(t, dir)
+	folder, err := torrent.Parse(onV3X)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "bbbbbbbb-0000-4000-8000-000000000002"
+	site := &fakeSite{}
+	site.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/d3x/match":
+			var in struct {
+				Items []v3x.MatchItem `json:"items"`
+			}
+			json.NewDecoder(r.Body).Decode(&in)
+			var match any
+			if in.Items[0].ContentHash == folder.ContentHash {
+				match = v3x.Match{Kind: "exact", ID: id, Name: folder.Name, InfoHash: folder.InfoHash}
+			}
+			matchJSON(w, match)
+		case "/torznab/download":
+			w.Write(onV3X)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(site.srv.Close)
+	m, _, _ := renamedManager(t, dir, parent, site)
+	j := startReused(t, m, dir)
+	if j.Duplicate == nil {
+		t.Fatal("doublon attendu par la signature du dossier")
+	}
+	if err := m.SeedExisting(j.ID); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, func() bool { g, _ := m.Get(j.ID); return g.State == StDone })
+	if g, _ := m.Get(j.ID); g.SeedError != "" {
+		t.Fatalf("le doublon trouvé par la signature du dossier se compare à elle : %q", g.SeedError)
+	}
+}

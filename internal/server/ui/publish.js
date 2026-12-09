@@ -529,6 +529,7 @@ async function cancelJob() {
 async function pollJob() {
   clearTimeout(pub.timer);
   if (!pub.job) return;
+  const wasReused = pub.job.reused;
   try {
     pub.job = await api("/ui/pub/" + pub.job.id);
   } catch (e) {
@@ -536,6 +537,11 @@ async function pollJob() {
   }
   renderJob();
   const j = pub.job;
+  // Le .torrent repris dit la taille et les fichiers qui partent : la fiche et les versions les relisent.
+  if (!wasReused && j.reused) {
+    loadFiche();
+    versionsSoon();
+  }
   const seedBusy = (j.published || (j.seedOnly && j.state === "done" && !j.seedNote)) && (!j.seed || j.seed.status === "checking") && !j.seedError;
   if (j.state === "hashing" || j.state === "publishing" || j.state === "seeding" || seedBusy) {
     pub.timer = setTimeout(pollJob, 700);
@@ -559,8 +565,8 @@ function renderJob() {
     d.append(el("span", "muted", label), el("b", null, value));
     facts.append(d);
   };
-  add("Fichiers", String(j.files.length));
-  add("Taille", fmtSize(j.total));
+  add("Fichiers", String(j.torrentFiles || j.files.length));
+  add("Taille", fmtSize(j.torrentTotal || j.total));
   add("Pièces", (j.pieceLength >= 1048576 ? j.pieceLength / 1048576 + " Mio" : j.pieceLength / 1024 + " Kio"));
   if (j.source && j.source !== "Ce PC") add("Sur", j.source);
   if (j.skipped && j.skipped.length) {
@@ -616,7 +622,7 @@ function renderJob() {
   }
 
   if (j.seedOnly) setStep("#st-hash", "ok", "Rien à fabriquer : c'est le .torrent de la fiche V3X qui part dans ton client.");
-  else if (j.state === "error") setStep("#st-hash", "bad", j.error);
+  else if (j.state === "error") setStep("#st-hash", "bad", j.error + (j.folderBusy ? ", puis rouvre la release" : ""));
   else if (j.state === "hashing" && j.reusing) {
     setStep("#st-hash", "run", j.reuseClient ? ".torrent trouvé dans " + j.reuseClient + " : vérification de " + j.reuseDone + " morceaux sur " + j.reuseTotal : "Recherche du .torrent dans tes clients…");
   } else if (j.state === "hashing") {

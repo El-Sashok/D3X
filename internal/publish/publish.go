@@ -93,15 +93,18 @@ type Job struct {
 	// ReuseSkipped : les fichiers du dossier laissés hors du .torrent.
 	ReuseName    string   `json:"reuseName,omitempty"`
 	ReuseSkipped []string `json:"reuseSkipped,omitempty"`
-	// FolderBusy : la reprise s'est arrêtée parce qu'un client télécharge encore le
-	// dossier (Error le dit). DupRedone : le doublon a été recherché aussi avec la
-	// signature du .torrent repris. ReuseOn : la reprise du .torrent d'un client est réglée.
-	FolderBusy bool   `json:"-"`
-	DupRedone  bool   `json:"-"`
-	ReuseOn    bool   `json:"-"`
-	InfoHash   string `json:"infoHash,omitempty"`
-	Error      string `json:"error,omitempty"`
-	ErrorBody  string `json:"errorBody,omitempty"`
+	// FolderBusy : la reprise s'est arrêtée parce qu'un torrent de tes clients qui
+	// seede le dossier est encore en cours (Error le dit). DupRedone : le doublon a
+	// été recherché aussi avec la signature du .torrent repris, RedoGone la fiche
+	// retirée que cette seconde recherche a trouvée. ReuseOn : la reprise du
+	// .torrent d'un client est réglée.
+	FolderBusy bool      `json:"folderBusy,omitempty"`
+	DupRedone  bool      `json:"-"`
+	RedoGone   *v3x.Gone `json:"-"`
+	ReuseOn    bool      `json:"-"`
+	InfoHash   string    `json:"infoHash,omitempty"`
+	Error      string    `json:"error,omitempty"`
+	ErrorBody  string    `json:"errorBody,omitempty"`
 	// DupError : la recherche de doublon sur V3X n'a pas répondu (la raison) ;
 	// Duplicate et Gone ne disent alors rien. Publier passe outre (le site
 	// refuse un doublon à l'envoi) ; le Lot ne range pas la release sans savoir.
@@ -144,8 +147,9 @@ type Job struct {
 	raw     []byte
 	cancel  context.CancelFunc
 
-	reuseEnv *crossseed.Env  // les clients où chercher un .torrent à reprendre
-	dupCtx   context.Context // les valeurs du contexte de Start (Retry du Lot), pour chercher le doublon du .torrent repris
+	reuseEnv   *crossseed.Env  // les clients où chercher un .torrent à reprendre
+	dupCtx     context.Context // les valeurs du contexte de Start (Retry du Lot), pour chercher le doublon du .torrent repris
+	dupContent string          // la signature des fichiers avec laquelle Duplicate a été trouvé
 }
 
 // TorrentSize : la taille et le nombre de fichiers du .torrent qui part sur V3X.
@@ -247,7 +251,8 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-// Start liste la release, cherche un doublon sur V3X et lance le hachage.
+// Start liste la release, cherche un doublon sur V3X et lance le hachage. Rend
+// une copie de la tâche, comme Get : le hachage écrit la tâche vivante.
 func (m *Manager) Start(src source.Source, where string) (*Job, error) {
 	return m.StartCtx(context.Background(), src, where)
 }
@@ -292,6 +297,9 @@ func (m *Manager) StartCtx(parent context.Context, src source.Source, where stri
 
 	// Doublon : mêmes fichiers (ou mêmes tailles au-delà de 100 Mio) déjà sur V3X.
 	j.Duplicate, j.Gone, j.DupError = findDuplicate(parent, v, plan.ContentHash, plan.SizeHash, plan.Total)
+	if j.Duplicate != nil {
+		j.dupContent = plan.ContentHash
+	}
 
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
@@ -310,9 +318,10 @@ func (m *Manager) StartCtx(parent context.Context, src source.Source, where stri
 	j.cancel = hcancel
 	m.mu.Lock()
 	m.jobs[j.ID] = j
+	c := *j
 	m.mu.Unlock()
 	go m.hash(hctx, j)
-	return j, nil
+	return &c, nil
 }
 
 // findDuplicate cherche sur V3X une release de ces empreintes. Fiche retirée :
@@ -340,47 +349,31 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 	)
 	reused := false
 	if j.reuseEnv != nil {
-		if raw, reused = cachedReuse(j.plan); reused {
-			if t, perr := torrent.Parse(raw); perr == nil {
-				m.mu.Lock()
-				j.PieceLength, j.Reused = t.PieceLength, true
-				j.ReuseName, j.ReuseSkipped = reuseDiff(raw, j.plan)
-				m.mu.Unlock()
-			}
-		} else {
+		m.mu.Lock()
+		j.Reusing = true
+		m.mu.Unlock()
+		r, busy := reuseFromClients(ctx, j.reuseEnv, j.src, j.plan, "D3X "+m.version, func(client string, done, total int) {
 			m.mu.Lock()
-			j.Reusing = true
+			j.ReuseClient, j.ReuseDone, j.ReuseTotal = client, done, total
 			m.mu.Unlock()
-			var (
-				pl   int64
-				busy string
-			)
-			raw, pl, reused, busy = reuseFromClients(ctx, j.reuseEnv, j.src, j.plan, "D3X "+m.version, func(client string, done, total int) {
-				m.mu.Lock()
-				j.ReuseClient, j.ReuseDone, j.ReuseTotal = client, done, total
-				m.mu.Unlock()
-			})
-			if ctx.Err() != nil {
-				return
-			}
-			m.mu.Lock()
-			j.Reusing = false
-			if busy != "" {
-				if j.State == StHashing {
-					j.State, j.Error, j.FolderBusy = StError, busy, true
-				}
-				m.mu.Unlock()
-				return
-			}
-			if reused {
-				j.PieceLength, j.Reused = pl, true
-				j.ReuseName, j.ReuseSkipped = reuseDiff(raw, j.plan)
-			}
-			m.mu.Unlock()
-			if reused {
-				j.plan.ReusePut(raw)
-			}
+		})
+		if ctx.Err() != nil {
+			return
 		}
+		m.mu.Lock()
+		j.Reusing = false
+		if busy != "" {
+			if j.State == StHashing {
+				j.State, j.Error, j.FolderBusy = StError, busy, true
+			}
+			m.mu.Unlock()
+			return
+		}
+		if r != nil {
+			raw, reused = r.Raw, true
+			j.PieceLength, j.Reused, j.ReuseName, j.ReuseSkipped = r.PieceLength, true, r.Name, r.Skipped
+		}
+		m.mu.Unlock()
 	}
 	if !reused {
 		raw, cached, err = j.src.Hash(ctx, j.plan, j.exclude, "D3X "+m.version, func(done, total int64) {
@@ -394,8 +387,8 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 	if err == nil {
 		t, perr = torrent.Parse(raw)
 	}
-	// Le .torrent repris n'a pas les empreintes du dossier (autres noms, sans
-	// ses annexes) : le doublon se cherche aussi par les siennes.
+	// Le .torrent repris n'a pas les empreintes du dossier (autres noms, ou des
+	// fichiers du dossier en moins) : le doublon se cherche aussi par les siennes.
 	var (
 		dup      *v3x.Match
 		gone     *v3x.Gone
@@ -438,15 +431,14 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 		}
 	}
 	if searched {
-		j.DupRedone = true
-		if j.Duplicate == nil {
-			j.Duplicate = dup
+		j.DupRedone, j.RedoGone = true, gone
+		if j.Duplicate == nil && dup != nil {
+			j.Duplicate, j.dupContent = dup, t.ContentHash
 		}
 		if j.Gone == nil {
 			j.Gone = gone
 		}
-		j.DupError = ""
-		if j.Duplicate == nil && j.Gone == nil {
+		if j.DupError == "" && j.Duplicate == nil && j.Gone == nil {
 			j.DupError = dupWhy
 		}
 	}
@@ -554,7 +546,11 @@ func (m *Manager) Download(id string) (v3x.FicheDownload, bool) {
 		return v3x.FicheDownload{}, false
 	}
 	total, files := j.TorrentSize()
-	return v3x.FicheDownload{Name: j.Name, TotalSize: total, FileCount: files}, true
+	name := j.Name
+	if j.ReuseName != "" {
+		name = j.ReuseName
+	}
+	return v3x.FicheDownload{Name: name, TotalSize: total, FileCount: files}, true
 }
 
 // SetClientDir corrige le dossier vu par le client. Renvoie la règle à
@@ -652,7 +648,7 @@ func (m *Manager) seed(ctx context.Context, j *Job, t crossseed.Target, cfg *con
 	}
 	if reused {
 		if tt, local := renamedOf(plan, raw); local != nil {
-			return m.seedOnCopy(ctx, j, t, cfg, key, id, raw, tt, clientDir, local, viaLinks)
+			return m.seedOnCopy(ctx, j, t, cfg, key, id, raw, tt, clientDir, crossseed.ClientJoin(clientDir, plan.Name), local, viaLinks)
 		}
 	}
 	note, via := "", "origin"
@@ -702,12 +698,12 @@ func (m *Manager) copyLinker(cfg *config.Config, t crossseed.Target, viaLinks bo
 	return link, ""
 }
 
-// copyPairs apparie les fichiers du .torrent à ceux du dossier ; un fichier du
-// .torrent sans équivalent refuse le seed.
+// copyPairs apparie les fichiers du .torrent tt, repris ou reçu de V3X, à ceux
+// du dossier ; un fichier du .torrent sans équivalent refuse le seed.
 func copyPairs(tt *torrent.Torrent, local []torrent.File) ([]client.Rename, error) {
 	pairs, missing := crossseed.PairSubset(tt.Files, local)
 	if len(missing) > 0 {
-		return nil, fmt.Errorf("%d fichier(s) du .torrent de V3X sans équivalent dans ton dossier, dont « %s »", len(missing), missing[0].Path)
+		return nil, fmt.Errorf("%d fichier(s) du .torrent sans équivalent dans ton dossier, dont « %s »", len(missing), missing[0].Path)
 	}
 	return pairs, nil
 }
@@ -715,7 +711,7 @@ func copyPairs(tt *torrent.Torrent, local []torrent.File) ([]client.Rename, erro
 // placeable refuse, avant l'envoi à V3X, un .torrent repris que seedOnCopy ne
 // saurait poser sur le dossier : mêmes stratégies, rien n'est ajouté au client.
 // Un client dont la liste est illisible laisse passer, comme clientSees.
-func (m *Manager) placeable(ctx context.Context, t crossseed.Target, cfg *config.Config, tt *torrent.Torrent, clientDir string, local []torrent.File, viaLinks bool) error {
+func (m *Manager) placeable(ctx context.Context, t crossseed.Target, cfg *config.Config, tt *torrent.Torrent, clientDir, self string, local []torrent.File, viaLinks bool) error {
 	pairs, err := copyPairs(tt, local)
 	if err != nil {
 		return err
@@ -732,7 +728,7 @@ func (m *Manager) placeable(ctx context.Context, t crossseed.Target, cfg *config
 			return nil
 		}
 	}
-	if err := m.engine.CanPlaceOnCopy(ctx, t, cfg, nil, tt, clientDir, "", local, pairs, nil, list); err != nil {
+	if err := m.engine.CanPlaceOnCopy(ctx, t, cfg, nil, tt, clientDir, self, local, pairs, nil, list); err != nil {
 		return errors.New("rien n'est envoyé à V3X : le .torrent repris de ton client n'a pas les noms de ton dossier, et " + t.Name + " ne pourra pas le poser dessus. " + err.Error())
 	}
 	return nil
@@ -743,7 +739,7 @@ func (m *Manager) placeable(ctx context.Context, t crossseed.Target, cfg *config
 // repli sur les noms ajustés dans le client, raison dans LinksNote), rien ne
 // bouge sur le disque, le détail
 // est gardé dans PlaceNote. Renvoie l'erreur de l'ajout, ErrInClient comprise.
-func (m *Manager) seedOnCopy(ctx context.Context, j *Job, t crossseed.Target, cfg *config.Config, key, id string, raw []byte, tt *torrent.Torrent, clientDir string, local []torrent.File, viaLinks bool) error {
+func (m *Manager) seedOnCopy(ctx context.Context, j *Job, t crossseed.Target, cfg *config.Config, key, id string, raw []byte, tt *torrent.Torrent, clientDir, self string, local []torrent.File, viaLinks bool) error {
 	pairs, err := copyPairs(tt, local)
 	if err != nil {
 		return err
@@ -770,7 +766,7 @@ func (m *Manager) seedOnCopy(ctx context.Context, j *Job, t crossseed.Target, cf
 		}
 	}
 	if !linked {
-		_, detail, err = m.engine.PlaceOnCopy(ctx, t, cfg, nil, key, id, raw, tt, clientDir, "", local, pairs, nil, list)
+		_, detail, err = m.engine.PlaceOnCopy(ctx, t, cfg, nil, key, id, raw, tt, clientDir, self, local, pairs, nil, list)
 	}
 	if err != nil {
 		via, detail = "", ""
@@ -817,7 +813,7 @@ func (m *Manager) clientSees(ctx context.Context, env *crossseed.Env, j *Job, ra
 	if local == nil {
 		return nil
 	}
-	return m.placeable(ctx, *t, pubConfig(env.Cfg), tt, dir, local, viaLinks)
+	return m.placeable(ctx, *t, pubConfig(env.Cfg), tt, dir, crossseed.ClientJoin(dir, plan.Name), local, viaLinks)
 }
 
 // placement : un client et où il voit le dossier d'une release.
@@ -1037,13 +1033,7 @@ func (m *Manager) SeedExisting(id string) error {
 	if j.cancel != nil {
 		j.cancel() // le hachage ne sert plus : le .torrent vient de V3X
 	}
-	clientID, contentHash := j.Client, j.plan.ContentHash
-	if j.Reused && j.raw != nil {
-		// Le doublon a été cherché avec les empreintes du .torrent repris.
-		if rt, err := torrent.Parse(j.raw); err == nil {
-			contentHash = rt.ContentHash
-		}
-	}
+	clientID, contentHash := j.Client, j.dupContent
 	m.mu.Unlock()
 
 	go func() {

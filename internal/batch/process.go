@@ -65,18 +65,23 @@ func (e *Engine) waitJob(l *lot, id string, done func(*publish.Job) bool, hard b
 const goneNoRepublish = " : jamais republiée par un lot, « Revoir » si la raison ne s'applique plus"
 
 // reuseNote : la simulation ne hache rien, mais le vrai lot reprend le .torrent
-// d'un client, et le doublon se revérifie alors avec ses empreintes.
-func reuseNote(j *publish.Job) string {
-	if !j.ReuseOn {
+// d'un torrent de tes clients qui seede le dossier (seeds), et le doublon se
+// revérifie alors avec ses empreintes.
+func reuseNote(seeds bool) string {
+	if !seeds {
 		return ""
 	}
 	return " · le vrai lot revérifiera le doublon avec le .torrent repris de ton client"
 }
 
+// folderBusyText : la raison rendue par la reprise, et ce que fait le membre ensuite.
+func folderBusyText(busy string) string { return busy + ", puis relance le lot" }
+
 // settleDup relit le doublon du job prêt : le .torrent repris d'un client n'a
 // pas les empreintes du dossier, et publish refait la recherche avec les siennes
-// (Duplicate, Gone, DupError). Un job dont la recherche n'a pas été refaite
-// (DupRedone) n'a rien à relire. Faux : la release est rangée, le job annulé.
+// (Duplicate, RedoGone, DupError). Un job dont la recherche n'a pas été refaite
+// (DupRedone) n'a rien à relire, et une fiche retirée de la première recherche
+// n'est pas reprise ici. Faux : la release est rangée, le job annulé.
 func (e *Engine) settleDup(l *lot, en *Entry, j *publish.Job, cancel func()) bool {
 	if !j.DupRedone {
 		return true
@@ -88,9 +93,9 @@ func (e *Engine) settleDup(l *lot, en *Entry, j *publish.Job, cancel func()) boo
 	case j.Duplicate != nil:
 		cancel()
 		e.decide(l.src, en, "duplicate", dupText(j.Duplicate), j.Duplicate.ID)
-	case j.Gone != nil:
+	case j.RedoGone != nil:
 		cancel()
-		e.decide(l.src, en, "review", goneText(j.Gone)+goneNoRepublish, "")
+		e.decide(l.src, en, "review", goneText(j.RedoGone)+goneNoRepublish, "")
 	default:
 		return true
 	}
@@ -98,7 +103,8 @@ func (e *Engine) settleDup(l *lot, en *Entry, j *publish.Job, cancel func()) boo
 }
 
 // waitReady attend la fin du hachage. Faux : le lot s'est arrêté (job
-// annulé, release laissée dans son état) ou le .torrent a échoué (erreur, ou « à vérifier » quand un client télécharge encore le dossier).
+// annulé, release laissée dans son état) ou le .torrent a échoué (erreur, ou
+// « à vérifier » quand un torrent de tes clients qui seede le dossier est en cours).
 func (e *Engine) waitReady(l *lot, en *Entry, j *publish.Job, cancel func()) (*publish.Job, bool) {
 	j2, err := e.waitJob(l, j.ID, func(x *publish.Job) bool { return x.State != publish.StHashing }, false)
 	if err == ErrStopped {
@@ -115,7 +121,7 @@ func (e *Engine) waitReady(l *lot, en *Entry, j *publish.Job, cancel func()) (*p
 				msg = j2.Error
 			}
 			if j2.FolderBusy {
-				state = "review"
+				state, msg = "review", folderBusyText(msg)
 			}
 		}
 		e.decide(l.src, en, state, msg, "")
@@ -280,7 +286,9 @@ func (e *Engine) process(l *lot, en *Entry) {
 			mbw = &mbWork{why: why}
 		}
 	}
+	var lastRef *string
 	ficheOf := func(ref *string) (*Fiche, error) {
+		lastRef = ref
 		in := FicheInput{ReleaseName: name, MediaInfo: mi, TmdbRef: ref}
 		if mbw != nil && mbw.mb != nil {
 			u := mbURL(mbw.mb.ID)
@@ -438,14 +446,32 @@ func (e *Engine) process(l *lot, en *Entry) {
 	}
 	summary := strings.Join(parts, " · ")
 	if o.Sim {
+		var seeds bool
+		var busy string
+		if j.ReuseOn {
+			seeds, busy = e.deps.PubReuseSeeded(ctx, j.ID)
+		}
 		cancel() // le hachage s'arrête ; fini, le .torrent reste en cache pour le vrai lot
-		e.decide(src, en, "simulated", "serait publiée : "+summary+reuseNote(j), "")
+		if busy != "" {
+			e.decide(src, en, "review", folderBusyText(busy), "")
+			return
+		}
+		e.decide(src, en, "simulated", "serait publiée : "+summary+reuseNote(seeds), "")
 		return
 	}
 
 	j, ok := e.waitReady(l, en, j, cancel)
 	if !ok || !e.settleDup(l, en, j, cancel) {
 		return
+	}
+	// Le .torrent repris d'un client n'a pas forcément les fichiers du dossier :
+	// la fiche en dit la taille et le nombre, elle est refaite avec les siens.
+	if size, files := j.TorrentSize(); size != j.Total || files != len(j.Files) {
+		if f, err = ficheOf(lastRef); err != nil {
+			cancel()
+			e.decide(src, en, "error", err.Error(), "")
+			return
+		}
 	}
 	// Le .torrent repris d'un client n'a pas forcément la taille du dossier : le
 	// REPACK se cherche aussi à la sienne.

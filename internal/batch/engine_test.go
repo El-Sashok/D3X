@@ -35,6 +35,7 @@ type fakeDeps struct {
 
 	pubStart   func(path string) (*publish.Job, error)
 	pubGet     func(id string) (*publish.Job, bool)
+	pubReuse   func(id string) (bool, string)
 	pubPublish func(id string, fields map[string]string) error
 	context    func() (*Context, error)
 	fiche      func(jobID string, in FicheInput) (*Fiche, error)
@@ -108,6 +109,12 @@ func (d *fakeDeps) PubGet(id string) (*publish.Job, bool) {
 		return nil, false
 	}
 	return d.pubGet(id)
+}
+func (d *fakeDeps) PubReuseSeeded(_ context.Context, id string) (bool, string) {
+	if d.pubReuse == nil {
+		return false, ""
+	}
+	return d.pubReuse(id)
 }
 func (d *fakeDeps) PubCancel(id string) {
 	d.mu.Lock()

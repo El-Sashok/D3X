@@ -12,6 +12,7 @@ import (
 	"github.com/V3x0rV3x/D3X/internal/config"
 	"github.com/V3x0rV3x/D3X/internal/crossseed"
 	"github.com/V3x0rV3x/D3X/internal/maketorrent"
+	"github.com/V3x0rV3x/D3X/internal/qbit"
 )
 
 // renamedRelease : une release locale « Fictive.Doc.S01… » et le .torrent
@@ -226,5 +227,27 @@ func TestReusePlacementCheckedBeforeUpload(t *testing.T) {
 	wait(t, func() bool { g, _ := m.Get(j.ID); return g.State != StPublishing })
 	if g, _ := m.Get(j.ID); g.State != StReady || g.Error == "" || site.uploaded != nil {
 		t.Fatalf("état %s, erreur %q, envoyé %d octets : rien ne doit partir", g.State, g.Error, len(site.uploaded))
+	}
+}
+
+func TestPlaceableSameRootRenamedFile(t *testing.T) {
+	parent, p, _ := renamedRelease(t, false)
+	q := *p
+	q.Files = []maketorrent.Entry{{Rel: "Fictive.Doc.2019.S01E01.mkv", Abs: p.Files[0].Abs, Size: p.Files[0].Size}}
+	raw := fakeTorrent(t, &q, 1<<15)
+	m, j, tg, fc := seedFixture(t, p, parent)
+	fc.list["aa11"] = &fakeEnt{Torrent: qbit.Torrent{Hash: "aa11", Name: p.Name, State: "stoppedUP", Progress: 1, Size: p.Total, TotalSize: p.Total, ContentPath: filepath.Join(parent, p.Name), SavePath: parent}}
+	fc.listing = map[string][]string{parent: {filepath.Join(parent, p.Name)}}
+	env, _ := m.clients()
+	if err := m.clientSees(context.Background(), env, j, raw); err != nil {
+		t.Fatalf("le torrent du client qui seede le dossier ne doit pas bloquer le renommage : %v", err)
+	}
+	if err := m.seed(context.Background(), j, tg, config.Defaults(), "pub:j1", "id1", raw); err != nil {
+		t.Fatal(err)
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if len(fc.renames) != 1 || j.SeedVia != "copy" {
+		t.Fatalf("renommages %v, via %q", fc.renames, j.SeedVia)
 	}
 }

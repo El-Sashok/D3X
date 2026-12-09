@@ -433,13 +433,13 @@ func (p *Plan) cacheKey() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// ReuseGet et ReusePut gardent le .torrent repris d'un client, sous une clé
-// sans taille de morceau (celle du client diffère souvent de celle du plan) et
-// marquée pour ne jamais croiser celle des .torrent hachés. ReuseGet ne compare
-// pas l'entrée au plan : le .torrent repris a d'autres noms, à l'appelant de
-// le valider.
-func (p *Plan) ReuseGet() ([]byte, bool) {
-	key := p.reuseKey()
+// ReuseGet et ReusePut gardent le .torrent repris du torrent hash d'un client,
+// sous une clé sans taille de morceau (celle du client diffère souvent de celle
+// du plan) et marquée pour ne jamais croiser celle des .torrent hachés.
+// ReuseGet ne compare pas l'entrée au plan : le .torrent repris a d'autres noms,
+// à l'appelant de le valider.
+func (p *Plan) ReuseGet(hash string) ([]byte, bool) {
+	key := p.reuseKey(hash)
 	b, ok := cacheRead(key)
 	if ok {
 		cacheTouch(key)
@@ -447,11 +447,11 @@ func (p *Plan) ReuseGet() ([]byte, bool) {
 	return b, ok
 }
 
-func (p *Plan) ReusePut(raw []byte) { cachePut(p.reuseKey(), raw) }
+func (p *Plan) ReusePut(hash string, raw []byte) { cachePut(p.reuseKey(hash), raw) }
 
-func (p *Plan) reuseKey() string {
+func (p *Plan) reuseKey(hash string) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "reuse\n%s\n%s\n", p.Root, Source)
+	fmt.Fprintf(h, "reuse\n%s\n%s\n%s\n", p.Root, Source, hash)
 	for _, f := range p.Files {
 		fmt.Fprintf(h, "%s\x00%d\x00%d\n", f.Rel, f.Size, f.ModTime.UnixNano())
 	}

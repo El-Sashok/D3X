@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -959,43 +960,133 @@ func TestLotRedoBeforeHashKept(t *testing.T) {
 	})
 }
 
-// Une fiche gardée dont le job est prêt avec une fiche retirée est publiée
-// comme avant : la recherche du doublon n'est relue que pour un .torrent repris.
-func TestLotReadyGoneUnchanged(t *testing.T) {
-	for _, redone := range []bool{false, true} {
-		d, p := happy(releases.Entry{Name: "X", Path: "/r/X", Video: true, Size: 10})
-		p.make = func(path string) *publish.Job {
-			j := videoJob(path)
-			j.Gone, j.DupRedone = &v3x.Gone{Status: "removed"}, redone
-			return j
-		}
-		d.last = map[string]journal.Event{"/r/X": {Kind: "batch_ready"}}
-		d.prepared = func(key string) (*Prepared, bool) {
-			return &Prepared{Name: "X", Fields: map[string]string{"releaseName": "X", "categoryId": "11"}}, key == "/r/X"
-		}
-		d.requests = func(string) (json.RawMessage, error) { return nil, nil }
-		en := run(t, quick(d), Options{}, "/r/X").Entries[0]
-		if redone && (en.State != "review" || !strings.Contains(en.Detail, "« Revoir »")) {
-			t.Fatalf("recherche refaite : fiche retirée à vérifier : %+v", en)
-		}
-		if !redone && en.State != "published" {
-			t.Fatalf("recherche non refaite : publiée comme avant : %+v", en)
-		}
+// Une fiche gardée dont le job est prêt est publiée même quand la fiche retirée
+// vient de la recherche du dossier : seule celle de la recherche refaite avec le
+// .torrent repris l'envoie à vérifier.
+func TestLotReadyGoneFirstSearchKept(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		redone    bool
+		redoGone  bool
+		wantState string
+	}{
+		{"recherche non refaite", false, false, "published"},
+		{"fiche retirée de la première recherche", true, false, "published"},
+		{"fiche retirée de la recherche refaite", true, true, "review"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d, p := happy(releases.Entry{Name: "X", Path: "/r/X", Video: true, Size: 10})
+			p.make = func(path string) *publish.Job {
+				j := videoJob(path)
+				gone := &v3x.Gone{Status: "removed"}
+				j.DupRedone = c.redone
+				if c.redoGone {
+					j.RedoGone = gone
+				}
+				if !c.redoGone || c.redone {
+					j.Gone = gone
+				}
+				return j
+			}
+			d.last = map[string]journal.Event{"/r/X": {Kind: "batch_ready"}}
+			d.prepared = func(key string) (*Prepared, bool) {
+				return &Prepared{Name: "X", Fields: map[string]string{"releaseName": "X", "categoryId": "11"}}, key == "/r/X"
+			}
+			d.requests = func(string) (json.RawMessage, error) { return nil, nil }
+			en := run(t, quick(d), Options{}, "/r/X").Entries[0]
+			if en.State != c.wantState || (c.wantState == "review" && !strings.Contains(en.Detail, "« Revoir »")) {
+				t.Fatalf("%+v", en)
+			}
+		})
 	}
 }
 
-func TestLotSimNotesReuse(t *testing.T) {
-	for _, on := range []bool{false, true} {
+func TestLotSimReuseNote(t *testing.T) {
+	const note = "revérifiera le doublon avec le .torrent repris"
+	for _, c := range []struct {
+		name   string
+		on     bool
+		seeds  bool
+		busy   string
+		state  string
+		note   bool
+		detail string
+	}{
+		{"reprise non réglée", false, true, "", "simulated", false, ""},
+		{"aucun torrent ne seede", true, false, "", "simulated", false, ""},
+		{"un torrent seede", true, true, "", "simulated", true, ""},
+		{"torrent en cours", true, true, "qBittorrent télécharge encore ce dossier (50 %) : attends la fin du téléchargement", "review", false, "qBittorrent télécharge encore ce dossier (50 %) : attends la fin du téléchargement, puis relance le lot"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d, p := happy(releases.Entry{Name: "A", Path: "/r/A", Video: true, Size: 10})
+			p.make = func(path string) *publish.Job {
+				j := videoJob(path)
+				j.ReuseOn = c.on
+				return j
+			}
+			var asked []string
+			d.pubReuse = func(id string) (bool, string) {
+				asked = append(asked, id)
+				return c.seeds, c.busy
+			}
+			en := run(t, quick(d), Options{Sim: true}, "/r/A").Entries[0]
+			if en.State != c.state || strings.Contains(en.Detail, note) != c.note {
+				t.Fatalf("%+v", en)
+			}
+			if c.state == "simulated" && !strings.HasPrefix(en.Detail, "serait publiée : ") {
+				t.Fatalf("%+v", en)
+			}
+			if c.detail != "" && en.Detail != c.detail {
+				t.Fatalf("détail %q, attendu %q", en.Detail, c.detail)
+			}
+			if (len(asked) > 0) != c.on {
+				t.Fatalf("clients lus : %v, reprise réglée %v", asked, c.on)
+			}
+		})
+	}
+}
+
+func TestLotFicheUsesTorrentSize(t *testing.T) {
+	last := func(torrent bool) (fiches int, description string) {
 		d, p := happy(releases.Entry{Name: "A", Path: "/r/A", Video: true, Size: 10})
 		p.make = func(path string) *publish.Job {
 			j := videoJob(path)
-			j.ReuseOn = on
+			j.State = publish.StHashing
 			return j
 		}
-		en := run(t, quick(d), Options{Sim: true}, "/r/A").Entries[0]
-		if en.State != "simulated" || !strings.HasPrefix(en.Detail, "serait publiée : ") || strings.Contains(en.Detail, "revérifiera le doublon avec le .torrent repris") != on {
-			t.Fatalf("reprise %v : %+v", on, en)
+		p.get = func(j *publish.Job) {
+			j.State = publish.StReady
+			if torrent {
+				j.TorrentTotal, j.TorrentFiles = 4<<30, 1
+				j.Reused = true
+			}
 		}
+		n := 0
+		d.fiche = func(jobID string, in FicheInput) (*Fiche, error) {
+			n++
+			f := &Fiche{Title: "Titre", TmdbQuery: "Titre 2020", Presentation: "fiche " + strconv.Itoa(n), NFO: "n", Language: "VO"}
+			f.Analysis.Title = "Titre"
+			f.Category = &struct {
+				ID   Text   `json:"id"`
+				Slug string `json:"slug"`
+			}{ID: "11", Slug: "films-videos-film"}
+			return f, nil
+		}
+		en := run(t, quick(d), Options{}, "/r/A").Entries[0]
+		if en.State != "published" {
+			t.Fatalf("%+v", en)
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return n, p.fields["job-/r/A"]["description"]
+	}
+	base, desc := last(false)
+	if desc != "fiche "+strconv.Itoa(base) {
+		t.Fatalf("sans reprise : %d fiches, description %q", base, desc)
+	}
+	n, desc := last(true)
+	if n != base+1 || desc != "fiche "+strconv.Itoa(n) {
+		t.Fatalf("la fiche doit être refaite avec la taille du .torrent repris : %d fiches (%d sans reprise), description %q", n, base, desc)
 	}
 }
 
@@ -1005,11 +1096,11 @@ func TestLotFolderBusyToReview(t *testing.T) {
 	d, p := happy(releases.Entry{Name: "A", Path: "/r/A", Video: true, Size: 10})
 	p.make = func(path string) *publish.Job {
 		j := videoJob(path)
-		j.State, j.Error, j.FolderBusy = publish.StError, "qBittorrent télécharge encore ce dossier (50 %) : attends la fin du téléchargement, puis rouvre la release", true
+		j.State, j.Error, j.FolderBusy = publish.StError, "qBittorrent télécharge encore ce dossier (50 %) : attends la fin du téléchargement", true
 		return j
 	}
 	en := run(t, quick(d), Options{}, "/r/A").Entries[0]
-	if en.State != "review" || !strings.Contains(en.Detail, "qBittorrent télécharge encore ce dossier (50 %)") {
+	if en.State != "review" || en.Detail != "qBittorrent télécharge encore ce dossier (50 %) : attends la fin du téléchargement, puis relance le lot" {
 		t.Fatalf("%+v", en)
 	}
 }
