@@ -12,12 +12,11 @@ const el = (tag, cls, text) => {
 };
 
 const TABS = [
-  { id: "todo", label: "À ajouter", statuses: ["add", "queued", "checking", "failed"], selectable: true, empty: "Rien à ajouter : tout ce que V3X a en commun avec ton client y est déjà." },
+  { id: "todo", label: "À ajouter", statuses: ["add", "queued", "checking", "failed"], selectable: true, empty: "Rien à ajouter : tout ce que V3X a en commun avec ton client y est déjà.", note: "Mêmes fichiers que sur V3X. Sous d'autres noms (« À ajouter sous tes noms »), D3X ajoute la release V3X à l'arrêt, donne à ses fichiers les noms de ta copie dans le client, puis vérifie : elle ne démarre qu'à 100 %. Rien n'est créé, déplacé ni renommé sur ton disque." },
   { id: "done", label: "Déjà en seed pour V3X", statuses: ["seeding", "in_client", "on_v3x"], empty: "Aucun torrent V3X dans ce client pour l'instant." },
-  { id: "renamed", label: "Noms différents", statuses: ["renamed"], selectable: true, empty: "", note: "Mêmes fichiers que sur V3X, sous d'autres noms. D3X ajoute la release V3X à l'arrêt, donne à ses fichiers les noms de ta copie dans le client, puis vérifie : elle ne démarre qu'à 100 %. Rien n'est créé, déplacé ni renommé sur ton disque." },
   { id: "none", label: "Pas sur V3X", statuses: ["none"], selectable: true, empty: "", note: "Ces releases n'existent pas sur V3X : de bonnes candidates à un upload. « Publier » ouvre la fiche d'une release ; coches-en plusieurs et « Passer au crible » les examine avec le .torrent de ton client, sans rien hacher, en simulation d'abord." },
   { id: "same", label: "Même vidéo", statuses: ["same_video"], selectable: true, empty: "", note: "La vidéo de ta copie est sur V3X à l'octet près, sous une autre forme (autre nom, .nfo en plus ou en moins, dossier au lieu d'un fichier seul). D3X pose la release V3X sur ta copie, à l'arrêt, et la fait vérifier : elle ne démarre que si tout est identique. S'il ne lui manque que de petits fichiers annexes (.nfo, sous-titres), le client les télécharge, puis seede. Aucun fichier de ta copie n'est déplacé ni remplacé." },
-  { id: "other", label: "Autres", statuses: ["gone_v3x", "partial", "error", "removed", "missing", "same_video_no"], empty: "" },
+  { id: "other", label: "Autres", statuses: ["gone_v3x", "partial", "error", "removed", "missing", "same_video_no", "renamed"], empty: "" },
 ];
 
 const STATUS = {
@@ -53,7 +52,7 @@ const PUB_STATES = [
 ];
 const PUB_STATE_OF_KIND = { published: "published", batch_ready: "ready", batch_review: "review", batch_simulated: "simulated", batch_duplicate: "duplicate", batch_ignored: "ignored", batch_error: "error" };
 const PUB_STATE_KIND = { ready: "add", review: "warn", simulated: "add", published: "ok", duplicate: "ok", client: "ok", error: "bad" };
-const PUB_CHIPS = ["", "pending", "ready", "review", "simulated", "published", "duplicate", "error", "ignored"];
+const PUB_CHIPS = ["", "pending", "ready", "review", "simulated", "published", "error", "ignored"];
 const pubLabel = (id) => (PUB_STATES.find((t) => t[0] === id) || [id, id])[1];
 
 const PAGE = 400;
@@ -1131,10 +1130,10 @@ function tabOf(status) {
   return TABS.find((t) => t.statuses.includes(status)) || TABS[TABS.length - 1];
 }
 
-// Onglet d'une ligne : une release « noms différents » reste dans son onglet
-// pendant son ajout et sa vérification.
+// Onglet d'une ligne : une release aux noms différents va dans « À ajouter »
+// si son client sait renommer les fichiers d'un torrent, sinon dans « Autres ».
 function tabOfRow(r) {
-  if (r.match && r.match.kind === "renamed" && ["queued", "checking", "failed"].includes(r.status)) return TABS.find((t) => t.id === "renamed");
+  if (r.status === "renamed") return TABS.find((t) => t.id === (r.canAdd ? "todo" : "other"));
   if (r.match && ["same_video", "same_file"].includes(r.match.kind) && ["queued", "checking", "failed"].includes(r.status)) return TABS.find((t) => t.id === "same");
   return tabOf(r.status);
 }
@@ -1642,6 +1641,16 @@ async function criblePoll() {
   if (cribleActive(prev) && !cribleActive(mine)) {
     if (mine) applyRunPubs(mine);
     refreshPubs("");
+    const dup = mine ? (mine.entries || []).filter((e) => e.state === "duplicate").length : 0;
+    if (dup) {
+      try {
+        renderStatus(await api("/ui/scan", {}));
+        poll();
+        toast(dup + " " + plural(dup, "release arrivée", "releases arrivées") + " sur V3X depuis l'analyse : analyse relancée pour " + plural(dup, "la ranger", "les ranger") + " dans l'onglet qui " + plural(dup, "la met", "les met") + " en seed.");
+      } catch (e) {
+        if (e.message !== "session") toast(e.message, "bad");
+      }
+    }
   }
   renderSelection();
   if (cribleActive(mine)) ui.cribleTimer = setTimeout(criblePoll, 3000);
@@ -1963,7 +1972,8 @@ function rowEl(r) {
   if (r.status === "none" && !r.own) {
     const st = pubStateOf(r);
     box.replaceChildren(el("span", "pill " + (PUB_STATE_KIND[st] || ""), pubLabel(st)));
-    if (ui.pubs[r.key] && ui.pubs[r.key].detail) box.append(el("div", "sub", ui.pubs[r.key].detail));
+    if (st === "duplicate") box.append(el("div", "sub", "Arrivée sur V3X depuis la dernière analyse : « Analyser à nouveau » la range dans l'onglet qui la met en seed avec le .torrent de V3X."));
+    else if (ui.pubs[r.key] && ui.pubs[r.key].detail) box.append(el("div", "sub", ui.pubs[r.key].detail));
   }
   if (r.own && r.own.state === "checking" && r.own.progress > 0) {
     const bar = el("div", "mini");
@@ -1989,7 +1999,7 @@ function rowEl(r) {
     bar.title = Math.round(r.progress * 100) + " %";
     box.append(bar);
   }
-  if (canPick(r)) {
+  if (canPick(r) && pubStateOf(r) !== "duplicate") {
     const b = el("button", "btn small", pubStateOf(r) === "review" ? "Revoir" : "Publier");
     b.type = "button";
     b.title = "Ouvre la fiche de cette release dans Publier : le .torrent est fabriqué sur ses fichiers, puis elle part en seed.";
