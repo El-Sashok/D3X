@@ -11,6 +11,7 @@ import (
 	"github.com/V3x0rV3x/D3X/internal/publish"
 	"github.com/V3x0rV3x/D3X/internal/releases"
 	"github.com/V3x0rV3x/D3X/internal/source"
+	"github.com/V3x0rV3x/D3X/internal/v3x"
 )
 
 // Deps : ce que le lot demande au reste de D3X. Le serveur les fournit ; les
@@ -34,6 +35,10 @@ type Deps interface {
 	// Publication (publish.Manager). PubStart cherche un doublon sur V3X
 	// (Job.DupError s'il n'a pas répondu) ; PubPublish envoie la release.
 	PubStart(ctx context.Context, src source.Source, path string) (*publish.Job, error)
+	// PubDuplicate : la release de V3X qui a ces fichiers (ou ces tailles),
+	// sans rien hacher ; nil si aucune, ou si sa fiche est retirée. Erreur si
+	// le site n'a pas répondu.
+	PubDuplicate(ctx context.Context, src source.Source, path string) (*v3x.Match, error)
 	PubGet(id string) (*publish.Job, bool)
 	// PubReuseSeeded : un torrent de tes clients seede-t-il le dossier, et l'un d'eux
 	// est-il en cours (busy, la raison) ? Sans rien exporter ni relire.

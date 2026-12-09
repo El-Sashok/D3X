@@ -257,6 +257,31 @@ func (m *Manager) Start(src source.Source, where string) (*Job, error) {
 	return m.StartCtx(context.Background(), src, where)
 }
 
+// matchPlan : la release de V3X qui a les mêmes fichiers (ou les mêmes tailles
+// au-delà de 100 Mio), Kind « gone » si sa fiche est retirée.
+// Duplicate : le doublon sur V3X de la release, sans créer de job ni hacher.
+// Une fiche retirée n'est pas un doublon.
+func (m *Manager) Duplicate(parent context.Context, src source.Source, where string) (*v3x.Match, error) {
+	if err := private(src, where); err != nil {
+		return nil, err
+	}
+	env, err := m.clients()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	defer cancel()
+	plan, err := src.Scan(ctx, where, env.Cfg.ExcludeList())
+	if err != nil {
+		return nil, err
+	}
+	d, _, why := findDuplicate(parent, env.V3X, plan.ContentHash, plan.SizeHash, plan.Total)
+	if why != "" {
+		return nil, errors.New(why)
+	}
+	return d, nil
+}
+
 // StartCtx : Start avec le contexte de l'appelant. Le Lot y met son Retry
 // (v3x.WithRetry) : la recherche de doublon attend alors la pause demandée par
 // le site au lieu d'échouer. Le hachage, lui, ne dépend jamais de parent.

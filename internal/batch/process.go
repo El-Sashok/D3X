@@ -187,18 +187,29 @@ func (e *Engine) process(l *lot, en *Entry) {
 		e.processReady(l, en)
 		return
 	}
+	why := ""
 	switch {
 	case en.Exec:
-		e.decide(src, en, "review", "contient un exécutable : jamais publié par un lot", "")
-		return
+		why = "contient un exécutable : jamais publié par un lot"
 	case o.Video && !en.Video && !en.Audio:
-		e.decide(src, en, "review", "ni vidéo ni album (option « Vidéos et albums seulement »)", "")
-		return
+		why = "ni vidéo ni album (option « Vidéos et albums seulement »)"
 	case o.Cap > 0 && float64(en.Size) > o.Cap*gib:
-		e.decide(src, en, "review", "au-delà du plafond de "+fmtNum(o.Cap)+" Gio : pas hachée", "")
-		return
+		why = "au-delà du plafond de " + fmtNum(o.Cap) + " Gio : pas hachée"
 	case en.Flat:
-		e.decide(src, en, "review", "dossier sans fichier à sa racine (collection, plusieurs releases ?)", "")
+		why = "dossier sans fichier à sa racine (collection, plusieurs releases ?)"
+	}
+	// Doublon d'abord, même pour une release que le lot ne hache pas : sa
+	// signature ne demande que la liste des fichiers.
+	if why != "" {
+		dup, err := e.deps.PubDuplicate(ctx, src, en.Path)
+		switch {
+		case err != nil:
+			e.decide(src, en, "error", dupCheckFailed(err.Error()), "")
+		case dup != nil:
+			e.decide(src, en, "duplicate", dupText(dup), dup.ID)
+		default:
+			e.decide(src, en, "review", why, "")
+		}
 		return
 	}
 	j, err := e.deps.PubStart(ctx, src, en.Path)

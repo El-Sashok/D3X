@@ -34,6 +34,7 @@ type fakeDeps struct {
 	tagsAsk  []string // les chemins demandés à Tags
 
 	pubStart   func(path string) (*publish.Job, error)
+	pubDup     func(path string) (*v3x.Match, error)
 	pubGet     func(id string) (*publish.Job, bool)
 	pubReuse   func(id string) (bool, string)
 	pubPublish func(id string, fields map[string]string) error
@@ -103,6 +104,13 @@ func (d *fakeDeps) PubStart(ctx context.Context, _ source.Source, path string) (
 		return nil, errors.New("pas de publication dans ce test")
 	}
 	return d.pubStart(path)
+}
+func (d *fakeDeps) PubDuplicate(ctx context.Context, _ source.Source, path string) (*v3x.Match, error) {
+	d.sawCtx(ctx, "PubDuplicate")
+	if d.pubDup == nil {
+		return nil, nil
+	}
+	return d.pubDup(path)
 }
 func (d *fakeDeps) PubGet(id string) (*publish.Job, bool) {
 	if d.pubGet == nil {
@@ -313,6 +321,46 @@ func TestEngineSimpleDecisions(t *testing.T) {
 	}
 	if r.Done != 4 {
 		t.Errorf("done = %d (l'entrée ignorée n'est pas traitée)", r.Done)
+	}
+}
+
+// Une release déjà sur V3X va dans « Déjà présent » même quand le lot ne la
+// hacherait pas (collection, plafond, exécutable, ni vidéo ni album).
+func TestEngineDuplicateBeforeReview(t *testing.T) {
+	d := &fakeDeps{entries: []releases.Entry{
+		{Name: "Serie.COMPLETE", Path: "/r/Serie.COMPLETE", Video: true, Flat: true, Size: 10},
+		{Name: "Enorme", Path: "/r/Enorme", Video: true, Size: 400 << 30},
+		{Name: "Logiciel", Path: "/r/Logiciel", Exec: true, Size: 10},
+		{Name: "Collection", Path: "/r/Collection", Video: true, Flat: true, Size: 10},
+		{Name: "Panne", Path: "/r/Panne", Video: true, Flat: true, Size: 10},
+	}}
+	d.pubDup = func(path string) (*v3x.Match, error) {
+		switch path {
+		case "/r/Serie.COMPLETE", "/r/Enorme", "/r/Logiciel":
+			return &v3x.Match{Kind: "exact", ID: "id" + path, Name: "Fiche"}, nil
+		case "/r/Panne":
+			return nil, errors.New("site muet")
+		}
+		return nil, nil
+	}
+	e := New(d)
+	if _, err := e.Start(Spec{Dir: "/r", Source: "local", Paths: []string{"/r/Serie.COMPLETE", "/r/Enorme", "/r/Logiciel", "/r/Collection", "/r/Panne"}, Options: Options{Sim: true, Video: true, Cap: 300}}); err != nil {
+		t.Fatal(err)
+	}
+	r := waitDone(t, e)
+	for _, p := range []string{"/r/Serie.COMPLETE", "/r/Enorme", "/r/Logiciel"} {
+		if en := entryByPath(r, p); en == nil || en.State != "duplicate" || en.Detail != dupText(&v3x.Match{Kind: "exact", Name: "Fiche"}) {
+			t.Errorf("%s : %+v, attendu duplicate", p, en)
+		}
+	}
+	if en := entryByPath(r, "/r/Collection"); en == nil || en.State != "review" || en.Detail != "dossier sans fichier à sa racine (collection, plusieurs releases ?)" {
+		t.Errorf("Collection : %+v", en)
+	}
+	if en := entryByPath(r, "/r/Panne"); en == nil || en.State != "error" || en.Detail != dupCheckFailed("site muet") {
+		t.Errorf("Panne : %+v", en)
+	}
+	if len(d.noRetry) != 0 {
+		t.Errorf("appels sans le Retry du lot : %v", d.noRetry)
 	}
 }
 

@@ -61,6 +61,9 @@ func (d batchDeps) SkipTags() map[string]bool {
 func (d batchDeps) PubStart(ctx context.Context, src source.Source, path string) (*publish.Job, error) {
 	return d.s.pub.StartCtx(ctx, src, path)
 }
+func (d batchDeps) PubDuplicate(ctx context.Context, src source.Source, path string) (*v3x.Match, error) {
+	return d.s.pub.Duplicate(ctx, src, path)
+}
 func (d batchDeps) PubGet(id string) (*publish.Job, bool) { return d.s.pub.Get(id) }
 func (d batchDeps) PubReuseSeeded(ctx context.Context, id string) (bool, string) {
 	return d.s.pub.ReuseSeeded(ctx, id)
