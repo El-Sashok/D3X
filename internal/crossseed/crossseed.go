@@ -924,7 +924,7 @@ func (e *Engine) markSameVideo(ctx context.Context, v *v3x.Client, retry *v3x.Re
 				// .iso à l'octet et au nom près).
 				file := sameFileExt[r.sig.BigExt]
 				best, inClient, ok := bestFileMatch(list, known, func(m v3x.FileMatch) bool {
-					return !file || sameReleaseName(m.Name, r.Name) || sameFileName(m.File, r.sig.BigName)
+					return m.Size <= r.sig.Real+max(libCompleteMaxFiles, r.sig.Real/4) && (!file || sameReleaseName(m.Name, r.Name) || sameFileName(m.File, r.sig.BigName))
 				})
 				if !ok {
 					continue
@@ -949,7 +949,8 @@ func (e *Engine) markSameVideo(ctx context.Context, v *v3x.Client, retry *v3x.Re
 }
 
 // bestFileMatch : parmi les fiches V3X retenues par keep, celle déjà dans un
-// client d'abord, sinon la plus seedée.
+// client d'abord, sinon la plus seedée. markSameVideo n'en retient qu'une qui
+// ne dépasse la copie que d'un quart (20 Mio au moins).
 func bestFileMatch(list []v3x.FileMatch, known map[string]bool, keep func(v3x.FileMatch) bool) (best v3x.FileMatch, inClient, ok bool) {
 	for _, m := range list {
 		if !keep(m) {
@@ -1010,12 +1011,22 @@ func (e *Engine) State() Status {
 
 // statusOf : le statut d'une ligne, suivi des ajouts compris (verrou tenu).
 func (e *Engine) statusOf(r *Row) string {
-	if r.Match != nil {
-		if w := e.watches[strings.ToLower(r.Match.InfoHash)]; w != nil {
-			return w.Status
-		}
+	if w := e.watchOf(r); w != nil {
+		return w.Status
 	}
 	return r.Status
+}
+
+// watchOf : l'ajout suivi fait sur cette ligne, pas sur une autre copie de la
+// même fiche (verrou tenu).
+func (e *Engine) watchOf(r *Row) *watch {
+	if r.Match == nil {
+		return nil
+	}
+	if w := e.watches[strings.ToLower(r.Match.InfoHash)]; w != nil && w.Key == r.Key {
+		return w
+	}
+	return nil
 }
 
 // Groupes de la page (un onglet chacun) : à l'intérieur d'un groupe, l'ordre
@@ -1031,10 +1042,8 @@ func (e *Engine) Rows() []Row {
 	for _, r := range e.rows {
 		c := *r
 		c.Status = e.statusOf(r)
-		if r.Match != nil {
-			if w := e.watches[strings.ToLower(r.Match.InfoHash)]; w != nil {
-				c.Progress, c.Detail = w.Progress, w.Detail
-			}
+		if w := e.watchOf(r); w != nil {
+			c.Progress, c.Detail = w.Progress, w.Detail
 		}
 		out = append(out, c)
 	}

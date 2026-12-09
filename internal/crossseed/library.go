@@ -546,7 +546,7 @@ type LibraryState struct {
 func (e *Engine) libStatus(r *LibRow) (string, float64, string) {
 	if r.Match != nil {
 		h := strings.ToLower(r.Match.InfoHash)
-		if w := e.watches[h]; w != nil {
+		if w := e.watches[h]; w != nil && w.Key == r.Key {
 			return w.Status, w.Progress, w.Detail
 		}
 		if st, ok := e.final[h]; ok && (r.Status == StChecking || r.Status == StQueued) {
