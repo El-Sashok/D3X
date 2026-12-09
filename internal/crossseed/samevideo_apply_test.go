@@ -32,7 +32,7 @@ func mkSingle(name string, size int64, tracker, src string) []byte {
 func TestPairSubset(t *testing.T) {
 	v := []torrent.File{{Path: "R/R.mkv", Size: 1000, Index: 0}, {Path: "R/R.nfo", Size: 45, Index: 1}}
 	local := []torrent.File{{Path: "L/l.mkv", Size: 1000}, {Path: "L/l.nfo", Size: 99}, {Path: "L/cover.jpg", Size: 7}}
-	pairs, missing := pairSubset(v, local)
+	pairs, missing := PairSubset(v, local)
 	if len(pairs) != 1 || pairs[0].From != "R/R.mkv" || pairs[0].To != "L/l.mkv" {
 		t.Fatalf("pairs : %+v", pairs)
 	}

@@ -28,11 +28,11 @@ import (
 // sameVideoCanAdd : texte d'une ligne « Même vidéo » qu'on peut ajouter.
 const sameVideoCanAdd = " : D3X peut la poser sur ta copie (le client ne télécharge au plus que de petits fichiers annexes, .nfo ou sous-titres)"
 
-// pairSubset associe les fichiers de la release V3X (v) à ceux de ta copie
+// PairSubset associe les fichiers de la release V3X (v) à ceux de ta copie
 // (local) de même taille, comme planRenames, mais sans exiger le même nombre :
 // les fichiers V3X sans équivalent sont rendus dans missing, ceux de ta copie
 // en trop sont ignorés.
-func pairSubset(v, local []torrent.File) (pairs []client.Rename, missing []torrent.File) {
+func PairSubset(v, local []torrent.File) (pairs []client.Rename, missing []torrent.File) {
 	bySize := map[int64][]int{}
 	for i, f := range local {
 		bySize[f.Size] = append(bySize[f.Size], i)
@@ -207,7 +207,6 @@ func freeFor(targets []string, local []torrent.File, lookup lookupFunc) error {
 // physiques dans le dossier de liens.
 func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) (string, string) {
 	q, cfg := tg.Client, WithCategory(env.Cfg, r.category)
-	link := e.linkerFor(cfg, tg)
 	m := r.Match
 	raw, err := env.V3X.DownloadTorrent(ctx, &v3x.Retry{}, m.ID)
 	if err != nil {
@@ -244,7 +243,7 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 	if !ok {
 		return StSameVideo, "emplacement de ta copie introuvable dans le client"
 	}
-	pairs, missing := pairSubset(t.Files, local)
+	pairs, missing := PairSubset(t.Files, local)
 	if !biggestPaired(t.Files, pairs) {
 		return StSameVideo, "la vidéo de la release V3X n'a pas d'équivalent de même taille dans ta copie"
 	}
@@ -260,26 +259,36 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 	if err != nil {
 		return StSameVideo, err.Error()
 	}
-	done := func(hash string, err error, detail string) (string, string) {
-		if err != nil {
-			var le *LinkError
-			switch {
-			case errors.Is(err, ErrInClient):
-				return StInClient, ""
-			case errors.As(err, &le):
-				return StSameVideo, le.Reason
-			case hash == "":
-				return StSameVideo, err.Error()
-			}
-			return StFailed, err.Error()
+	hash, detail, err := e.PlaceOnCopy(ctx, tg, cfg, r.Key, m.ID, raw, t, save, r.contentPath, local, pairs, missing, all)
+	if err != nil {
+		var le *LinkError
+		switch {
+		case errors.Is(err, ErrInClient):
+			return StInClient, ""
+		case errors.As(err, &le):
+			return StSameVideo, le.Reason
+		case hash == "":
+			return StSameVideo, err.Error()
 		}
-		if minP > 0 {
-			e.allowMissing(hash, minP)
-			n := len(missing)
-			detail += map[bool]string{true: " ; après la vérification, le client télécharge le petit fichier manquant, puis seede", false: fmt.Sprintf(" ; après la vérification, le client télécharge les %d petits fichiers manquants, puis seede", n)}[n == 1]
-		}
-		return StChecking, detail
+		return StFailed, err.Error()
 	}
+	if minP > 0 {
+		e.allowMissing(hash, minP)
+		n := len(missing)
+		detail += map[bool]string{true: " ; après la vérification, le client télécharge le petit fichier manquant, puis seede", false: fmt.Sprintf(" ; après la vérification, le client télécharge les %d petits fichiers manquants, puis seede", n)}[n == 1]
+	}
+	return StChecking, detail
+}
+
+// PlaceOnCopy pose le .torrent t sur une copie locale aux noms éventuellement
+// différents : save est le dossier (vu par le client) qui la contient, local
+// ses fichiers (chemins relatifs à save), self son emplacement dans le client
+// s'il y est, sinon "". Mêmes stratégies, dans l'ordre, que « Même vidéo ».
+// Rend le hash ajouté et le détail ; un refus avant tout ajout rend hash == ""
+// et une erreur (un *LinkError pour une raison de liens).
+func (e *Engine) PlaceOnCopy(ctx context.Context, tg Target, cfg *config.Config, key, id string, raw []byte, t *torrent.Torrent, save, self string, local []torrent.File, pairs []client.Rename, missing []torrent.File, all []client.Torrent) (hash, detail string, err error) {
+	q := tg.Client
+	link := e.linkerFor(cfg, tg)
 	missRen := mapMissing(pairs, missing)
 
 	// 1. Même rangement : la release V3X tombe telle quelle sur ta copie, au
@@ -305,15 +314,15 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 		}
 		if len(targets) > 0 {
 			if err := freeFor(targets, inLocal, diskLookup(ctx, q, dest, tg.PathMap)); err != nil {
-				return StSameVideo, err.Error()
+				return "", "", err
 			}
 		}
-		hash, err := e.AddAndVerify(ctx, tg, cfg, r.Key, m.ID, raw, dest)
+		hash, err = e.AddAndVerify(ctx, tg, cfg, key, id, raw, dest)
 		where := "sur ta copie, rien ne bouge sur le disque"
 		if d != "" {
 			where = "dans le dossier « " + d + " » de ta copie, rien ne bouge sur le disque"
 		}
-		return done(hash, err, "posée "+where)
+		return hash, "posée " + where, err
 	}
 
 	ren := append(append([]client.Rename{}, pairs...), missRen...)
@@ -326,42 +335,43 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 	if wr := wrappedRoot(ren); wr != "" && canStripRoot(q) {
 		if len(missTo) > 0 {
 			if err := freeFor(missTo, local, diskLookup(ctx, q, save, tg.PathMap)); err != nil {
-				return StSameVideo, err.Error()
+				return "", "", err
 			}
 		}
-		hash, _, err := e.addAndRename(ctx, tg, cfg, r.Key, m.ID, raw, save, ren, true)
-		return done(hash, err, "ajoutée sans le dossier « "+wr+" » du .torrent, rien ne bouge sur le disque")
+		hash, _, err = e.addAndRename(ctx, tg, cfg, key, id, raw, save, ren, true)
+		return hash, "ajoutée sans le dossier « " + wr + " » du .torrent, rien ne bouge sur le disque", err
 	}
 	// 3. Renommages dans le client.
 	var renErr error
 	if q.CanRename() {
 		lookup := diskLookup(ctx, q, save, tg.PathMap)
-		renErr = renameSafe(ren, local, save, r.contentPath, all, lookup)
+		renErr = renameSafe(ren, local, save, self, all, lookup)
 		if renErr == nil && len(missTo) > 0 {
 			renErr = freeFor(missTo, local, lookup)
 		}
 		if renErr == nil {
-			hash, n, err := e.addAndRename(ctx, tg, cfg, r.Key, m.ID, raw, save, ren, false)
-			return done(hash, err, fmt.Sprintf("%d nom%s ajusté%s dans le client, rien ne bouge sur le disque", n, plural(n), plural(n)))
+			var n int
+			hash, n, err = e.addAndRename(ctx, tg, cfg, key, id, raw, save, ren, false)
+			return hash, fmt.Sprintf("%d nom%s ajusté%s dans le client, rien ne bouge sur le disque", n, plural(n), plural(n)), err
 		}
 	}
 	// 4. Liens physiques dans le dossier de liens : ta copie n'est pas touchée,
 	//    les annexes sont téléchargées à côté des liens.
 	if link != nil {
-		if minP > 0 && cfg.Links.Symbolic {
-			return StSameVideo, "compléter n'est pas possible avec des liens symboliques : le client doit pouvoir écrire les morceaux qui touchent tes fichiers"
+		if len(missing) > 0 && cfg.Links.Symbolic {
+			return "", "", &LinkError{Reason: "compléter n'est pas possible avec des liens symboliques : le client doit pouvoir écrire les morceaux qui touchent tes fichiers"}
 		}
-		return e.sameVideoLinked(ctx, tg, cfg, r, link, raw, t, save, pairs, all, done)
+		return e.sameVideoLinked(ctx, tg, cfg, key, id, link, raw, t, save, pairs, all)
 	}
 	if renErr != nil {
-		return StSameVideo, renErr.Error() + " : ajout à faire à la main"
+		return "", "", errors.New(renErr.Error() + " : ajout à faire à la main")
 	}
-	return StSameVideo, q.Kind() + " ne sait pas renommer les fichiers d'un torrent : ajout impossible (ou active les liens dans les réglages)"
+	return "", "", errors.New(q.Kind() + " ne sait pas renommer les fichiers d'un torrent : ajout impossible (ou active les liens dans les réglages)")
 }
 
 // sameVideoLinked : comme addLinked, pour les seuls fichiers appariés ; les
 // annexes manquantes seront téléchargées dans le dossier de liens.
-func (e *Engine) sameVideoLinked(ctx context.Context, tg Target, cfg *config.Config, r *Row, link Linker, raw []byte, t *torrent.Torrent, save string, pairs []client.Rename, all []client.Torrent, done func(string, error, string) (string, string)) (string, string) {
+func (e *Engine) sameVideoLinked(ctx context.Context, tg Target, cfg *config.Config, key, id string, link Linker, raw []byte, t *torrent.Torrent, save string, pairs []client.Rename, all []client.Torrent) (string, string, error) {
 	dir := strings.TrimSpace(tg.LinksDir)
 	size := map[int]int64{}
 	for _, f := range t.Files {
@@ -379,9 +389,9 @@ func (e *Engine) sameVideoLinked(ctx context.Context, tg Target, cfg *config.Con
 	}
 	for root := range roots {
 		if occupied(all, clientJoin(dir, root)) {
-			return StSameVideo, "« " + root + " » est déjà l'emplacement d'un torrent dans ton dossier de liens"
+			return "", "", &LinkError{Reason: "« " + root + " » est déjà l'emplacement d'un torrent dans ton dossier de liens"}
 		}
 	}
-	hash, err := e.linkAndAdd(ctx, tg, cfg, link, dir, lp, r.Key, r.Match.ID, raw)
-	return done(hash, err, fmt.Sprintf("%d lien%s physique%s dans « %s », ta copie n'est pas touchée", len(lp), plural(len(lp)), plural(len(lp)), dir))
+	hash, err := e.linkAndAdd(ctx, tg, cfg, link, dir, lp, key, id, raw)
+	return hash, fmt.Sprintf("%d lien%s physique%s dans « %s », ta copie n'est pas touchée", len(lp), plural(len(lp)), plural(len(lp)), dir), err
 }
