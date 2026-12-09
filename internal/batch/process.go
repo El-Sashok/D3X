@@ -181,6 +181,16 @@ func (e *Engine) process(l *lot, en *Entry) {
 	}
 	l.job = j.ID
 	cancel := func() { e.deps.PubCancel(j.ID); l.job = "" }
+	// Le .torrent repris peut porter d'autres noms que le dossier : la
+	// recherche de doublon refaite avec ses empreintes ne se lit qu'une fois
+	// la reprise finie.
+	if o.ClientTorrent {
+		j2, ok := e.waitReady(l, en, j, cancel)
+		if !ok {
+			return
+		}
+		j = j2
+	}
 	if j.DupError != "" {
 		cancel()
 		e.decide(src, en, "error", dupCheckFailed(j.DupError), "")
@@ -211,11 +221,6 @@ func (e *Engine) process(l *lot, en *Entry) {
 		cancel()
 		e.decide(src, en, "review", goneText(j.Gone)+" : jamais republiée par un lot, « Revoir » si la raison ne s'applique plus", "")
 		return
-	}
-	if o.ClientTorrent {
-		if _, ok := e.waitReady(l, en, j, cancel); !ok {
-			return
-		}
 	}
 
 	// MediaInfo pendant le hachage.

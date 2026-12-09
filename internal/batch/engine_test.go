@@ -836,3 +836,22 @@ func TestEngineSeededDuplicateCheck(t *testing.T) {
 	}
 	d.mu.Unlock()
 }
+
+func TestEngineClientTorrentDuplicateAfterReuse(t *testing.T) {
+	d := &fakeDeps{entries: []releases.Entry{{Name: "Fictive.Film.2006.1080p-D3X.mkv", Path: "/r/Fictive.Film.2006.1080p-D3X.mkv", Video: true, Size: 10}}}
+	d.pubStart = func(path string) (*publish.Job, error) {
+		return &publish.Job{ID: path, State: publish.StHashing}, nil
+	}
+	d.pubGet = func(id string) (*publish.Job, bool) {
+		return &publish.Job{ID: id, State: publish.StReady, Reused: true, Duplicate: &v3x.Match{Kind: "exact", ID: "fiche-1", Name: "Fictive.Film.2006.1080p-D3X"}}, true
+	}
+	e := New(d)
+	if _, err := e.Start(Spec{Source: "local", Paths: []string{"/r/Fictive.Film.2006.1080p-D3X.mkv"}, Options: Options{Sim: true, ClientTorrent: true}}); err != nil {
+		t.Fatal(err)
+	}
+	r := waitDone(t, e)
+	en := entryByPath(r, "/r/Fictive.Film.2006.1080p-D3X.mkv")
+	if en == nil || en.State != "duplicate" {
+		t.Fatalf("doublon trouvé avec les empreintes du .torrent repris : %+v", en)
+	}
+}
