@@ -79,6 +79,12 @@ function hasMediaInfo(t) {
   return /^(General|Général)\s*$/m.test(t) || /(Complete name|Nom complet)\s*:/.test(t);
 }
 
+// MediaInfo d'un .nfo : du « General » (ou « Général ») seul sur sa ligne à la fin.
+function nfoMediaInfo(text) {
+  const m = /^[ \t]*(General|Général)[ \t]*$/m.exec(text || "");
+  return m ? text.slice(m.index).trim() : "";
+}
+
 // NFO à publier : le .nfo de la release, suivi du MediaInfo s'il n'en a pas.
 function nfoWithMediaInfo(nfo, mi) {
   if (!nfo) return "";
@@ -801,7 +807,7 @@ async function loadFiche(force) {
   try {
     const f = await api("/ui/pub/" + j.id + "/fiche", {
       releaseName: $("#f-name").value.trim() || releaseNameOf(j),
-      mediainfo: pub.mediainfo,
+      mediainfo: nfoMediaInfo($("#f-nfo").value) || pub.mediainfo,
       tmdbRef: pub.tmdb && !isGame() ? pub.tmdb.type + "/" + pub.tmdb.id : null,
       mbRef: pub.mb ? mbURL(pub.mb) : null,
       igdbId: isGame() && pub.game ? pub.game.id : null,
