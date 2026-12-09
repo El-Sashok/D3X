@@ -43,6 +43,10 @@ type fakeClient struct {
 	listing map[string][]string
 	// exports : les .torrent que le client a rendus.
 	exports int
+	// names : les noms de fichiers que le client donne à chaque torrent
+	// ajouté ; renames : les renommages demandés (ancien -> nouveau).
+	names   map[string][]string
+	renames []string
 }
 
 type fakeEnt struct {
@@ -101,7 +105,35 @@ func newFakeClient(t *testing.T) *fakeClient {
 			p, _ := torrent.Parse(raw)
 			h := strings.ToLower(p.InfoHash)
 			f.list[h] = &fakeEnt{Torrent: qbit.Torrent{Hash: h, Name: p.Name, State: "stoppedDL"}}
+			if f.names == nil {
+				f.names = map[string][]string{}
+			}
+			f.names[h] = nil
+			for _, x := range p.Files {
+				f.names[h] = append(f.names[h], x.Path)
+			}
 			io.WriteString(w, "Ok.")
+		case "/api/v2/torrents/files":
+			names, ok := f.names[strings.ToLower(r.Form.Get("hash"))]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			out := []map[string]interface{}{}
+			for i, n := range names {
+				out = append(out, map[string]interface{}{"index": i, "name": n, "size": 1})
+			}
+			json.NewEncoder(w).Encode(out)
+		case "/api/v2/torrents/renameFile":
+			names := f.names[strings.ToLower(r.Form.Get("hash"))]
+			for i, n := range names {
+				if n == r.Form.Get("oldPath") {
+					names[i] = r.Form.Get("newPath")
+					f.renames = append(f.renames, n+" -> "+names[i])
+					return
+				}
+			}
+			w.WriteHeader(http.StatusConflict)
 		case "/api/v2/torrents/recheck":
 			if e := f.list[strings.ToLower(r.Form.Get("hashes"))]; e != nil {
 				e.left = 2

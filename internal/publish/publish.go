@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"path"
 	"strconv"
 	"strings"
@@ -119,6 +120,9 @@ type Job struct {
 	// repli sur les fichiers d'origine quand les liens étaient demandés.
 	SeedVia   string `json:"seedVia,omitempty"`
 	LinksNote string `json:"linksNote,omitempty"`
+	// PlaceNote : le détail de la pose sur une copie aux noms différents
+	// (SeedVia « copy »).
+	PlaceNote string `json:"placeNote,omitempty"`
 
 	// Source des fichiers (ce PC ou la seedbox) et son nom pour la page.
 	Source string `json:"source"`
@@ -561,7 +565,7 @@ func (m *Manager) SetLinks(id string, on bool) error {
 // l'erreur de l'ajout retenu, ErrInClient comprise.
 func (m *Manager) seed(ctx context.Context, j *Job, t crossseed.Target, cfg *config.Config, key, id string, raw []byte) error {
 	m.mu.Lock()
-	viaLinks, clientDir := j.Links, j.ClientDir
+	viaLinks, clientDir, plan := j.Links, j.ClientDir, j.plan
 	m.mu.Unlock()
 	// Dossier de ce PC resté sans traduction pour un client sous Linux : il ne
 	// le lirait pas (ftpktf, 7/11/26). Rien n'est ajouté, le membre corrige
@@ -570,6 +574,9 @@ func (m *Manager) seed(ctx context.Context, j *Job, t crossseed.Target, cfg *con
 		if list, lerr := t.Client.List(ctx, nil); lerr == nil && crossseed.ForeignDir(clientDir, list) {
 			return crossseed.ForeignDirError(clientDir, t.Name)
 		}
+	}
+	if tt, local := renamedOf(plan, raw); local != nil {
+		return m.seedOnCopy(ctx, j, t, cfg, key, id, raw, tt, clientDir, local)
 	}
 	note, via := "", "origin"
 	var err error
@@ -606,18 +613,51 @@ func (m *Manager) seed(ctx context.Context, j *Job, t crossseed.Target, cfg *con
 	return err
 }
 
+// seedOnCopy pose le .torrent sur le dossier local dont les noms diffèrent des
+// siens (.torrent repris d'un client) : rien ne bouge sur le disque, le détail
+// est gardé dans PlaceNote. Renvoie l'erreur de l'ajout, ErrInClient comprise.
+func (m *Manager) seedOnCopy(ctx context.Context, j *Job, t crossseed.Target, cfg *config.Config, key, id string, raw []byte, tt *torrent.Torrent, clientDir string, local []torrent.File) error {
+	pairs, missing := crossseed.PairSubset(tt.Files, local)
+	if len(missing) > 0 {
+		return fmt.Errorf("%d fichier(s) du .torrent de V3X sans équivalent dans ton dossier, dont « %s »", len(missing), missing[0].Path)
+	}
+	if clientDir != "" {
+		if unseen := crossseed.UnseenFiles(ctx, t.Client, clientDir, local); unseen != "" {
+			return crossseed.UnseenError(unseen, t.Name)
+		}
+	}
+	list, err := t.Client.List(ctx, nil)
+	if err != nil {
+		return err
+	}
+	_, detail, err := m.engine.PlaceOnCopy(ctx, t, cfg, key, id, raw, tt, clientDir, "", local, pairs, nil, list)
+	via := "copy"
+	if err != nil {
+		via, detail = "", ""
+	}
+	m.mu.Lock()
+	j.SeedVia, j.PlaceNote = via, detail
+	m.mu.Unlock()
+	return err
+}
+
 // clientSees refuse l'envoi quand le client choisi dit ne voir ni les
 // fichiers de la release, ni (seed par liens) son dossier de liens. Un client
 // qui ne sait pas répondre laisse passer. Le membre corrige, puis renvoie.
 func (m *Manager) clientSees(ctx context.Context, env *crossseed.Env, j *Job, raw []byte) error {
 	m.mu.Lock()
-	clientID, dir, viaLinks, linksDir := j.Client, j.ClientDir, j.Links, j.LinksDir
+	clientID, dir, viaLinks, linksDir, plan := j.Client, j.ClientDir, j.Links, j.LinksDir, j.plan
 	m.mu.Unlock()
 	t := env.Get(clientID)
 	if t == nil || dir == "" {
 		return nil
 	}
-	p := crossseed.UnseenRelease(ctx, t.Client, dir, raw)
+	var p string
+	if _, local := renamedOf(plan, raw); local != nil {
+		p = crossseed.UnseenFiles(ctx, t.Client, dir, local)
+	} else {
+		p = crossseed.UnseenRelease(ctx, t.Client, dir, raw)
+	}
 	if p == "" {
 		return nil
 	}

@@ -621,7 +621,7 @@ function renderJob() {
     setStep("#st-hash", "run", j.reuseClient ? ".torrent trouvé dans " + j.reuseClient + " : vérification de " + j.reuseDone + " morceaux sur " + j.reuseTotal : "Recherche du .torrent dans tes clients…");
   } else if (j.state === "hashing") {
     setStep("#st-hash", "run", "Hachage : " + fmtSize(j.hashed) + " sur " + fmtSize(j.total));
-  } else setStep("#st-hash", "ok", j.fromCache ? "Repris du cache : ces fichiers ont déjà été hachés." : j.reused ? "Repris du .torrent de ton client." : "Prêt.");
+  } else setStep("#st-hash", "ok", j.fromCache ? "Repris du cache : ces fichiers ont déjà été hachés." : j.reused ? "Repris du .torrent de ton client." + reuseDetail(j) : "Prêt.");
   const hashPct = j.reusing ? (j.reuseTotal ? (j.reuseDone / j.reuseTotal) * 100 : 0) : j.total ? (j.hashed / j.total) * 100 : 0;
   $("#st-hash-bar").style.width = Math.round(hashPct) + "%";
   $("#st-hash .mini").classList.toggle("hidden", j.state !== "hashing");
@@ -1596,6 +1596,16 @@ function seedText(j, what) {
   return t + linksOutcome(j);
 }
 
+// Ce que le .torrent repris change par rapport au dossier : le nom du client,
+// et les fichiers laissés de côté (trois au plus nommés).
+function reuseDetail(j) {
+  let s = "";
+  if (j.reuseName) s += " Le .torrent garde le nom de ton client : « " + j.reuseName + " ».";
+  const k = (j.reuseSkipped || []).length;
+  if (k) s += " " + k + " fichier" + (k > 1 ? "s" : "") + " de ton dossier laissé" + (k > 1 ? "s" : "") + " hors du .torrent : " + j.reuseSkipped.slice(0, 3).join(", ") + (k > 3 ? " et " + (k - 3) + " autre" + (k > 4 ? "s" : "") : "") + ".";
+  return s;
+}
+
 // Voie du seed, à la suite du texte de seed : repli sur les fichiers d'origine
 // (avec sa raison) ou rangement par liens. Rien quand le seed a échoué, ce
 // serait contradictoire.
@@ -1603,6 +1613,7 @@ function linksOutcome(j) {
   if (j.seedError) return "";
   if (j.linksNote) return " " + j.linksNote.charAt(0).toUpperCase() + j.linksNote.slice(1) + ", seed sur les fichiers d'origine.";
   if (j.seedVia === "links") return " Rangée par liens dans « " + j.linksDir + " ».";
+  if (j.seedVia === "copy" && j.placeNote) return " " + j.placeNote.charAt(0).toUpperCase() + j.placeNote.slice(1) + ".";
   return "";
 }
 

@@ -628,6 +628,8 @@ func (e *Engine) noteLinks(l *lot, en *Entry) {
 				add = " · " + j.LinksNote + ", seed sur les fichiers d'origine"
 			case j.SeedVia == "links":
 				add = " · liens dans « " + j.LinksDir + " »"
+			case j.SeedVia == "copy" && j.PlaceNote != "":
+				add = " · " + j.PlaceNote
 			}
 			if add != "" {
 				e.set(func(*Run) { en.Detail += add })

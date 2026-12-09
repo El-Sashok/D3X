@@ -38,11 +38,19 @@ func Unseen(ctx context.Context, q client.Client, paths []string) string {
 // (vu par le client). "" si le .torrent est illisible.
 func UnseenRelease(ctx context.Context, q client.Client, save string, raw []byte) string {
 	t, err := torrent.Parse(raw)
-	if err != nil || len(t.Files) == 0 {
+	if err != nil {
 		return ""
 	}
-	paths := make([]string, len(t.Files))
-	for i, f := range t.Files {
+	return UnseenFiles(ctx, q, save, t.Files)
+}
+
+// UnseenFiles : Unseen pour ces fichiers rangés dans save (vu par le client).
+func UnseenFiles(ctx context.Context, q client.Client, save string, files []torrent.File) string {
+	if len(files) == 0 {
+		return ""
+	}
+	paths := make([]string, len(files))
+	for i, f := range files {
 		paths[i] = clientJoin(save, f.Path)
 	}
 	return Unseen(ctx, q, paths)

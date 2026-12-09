@@ -27,6 +27,40 @@ func planFile(p *maketorrent.Plan, f maketorrent.Entry) string {
 	return p.Name + "/" + f.Rel
 }
 
+// localFiles : les fichiers du plan, aux chemins qu'ils auraient dans un
+// .torrent fait sur place.
+func localFiles(p *maketorrent.Plan) []torrent.File {
+	local := make([]torrent.File, len(p.Files))
+	for i, f := range p.Files {
+		local[i] = torrent.File{Path: planFile(p, f), Size: f.Size, Index: i}
+	}
+	return local
+}
+
+// renamedOf lit le .torrent raw et rend, quand un de ses fichiers n'a pas son
+// chemin et sa taille dans le plan p, les fichiers locaux de p. Sinon (ou
+// sans plan, ou .torrent illisible) local est nil.
+func renamedOf(p *maketorrent.Plan, raw []byte) (t *torrent.Torrent, local []torrent.File) {
+	if p == nil {
+		return nil, nil
+	}
+	t, err := torrent.Parse(raw)
+	if err != nil {
+		return nil, nil
+	}
+	local = localFiles(p)
+	size := make(map[string]int64, len(local))
+	for _, f := range local {
+		size[f.Path] = f.Size
+	}
+	for _, f := range t.Files {
+		if s, ok := size[f.Path]; !ok || s != f.Size {
+			return t, local
+		}
+	}
+	return t, nil
+}
+
 // sideTotal : la taille des annexes du plan, plafonnée à crossseed.SideFilesMax.
 func sideTotal(p *maketorrent.Plan) int64 {
 	var n int64
@@ -50,11 +84,10 @@ func reusable(p *maketorrent.Plan, t *torrent.Torrent) (files []maketorrent.Entr
 	if pl < maketorrent.MinPieceLength || pl > maketorrent.MaxPieceLength || pl&(pl-1) != 0 || int64(len(t.Pieces)) != 20*((t.Total+pl-1)/pl) {
 		return nil, nil, fmt.Sprintf("pièces de %d octets", pl)
 	}
-	local := make([]torrent.File, len(p.Files))
-	byPath := make(map[string]int, len(p.Files))
-	for i, f := range p.Files {
-		local[i] = torrent.File{Path: planFile(p, f), Size: f.Size, Index: i}
-		byPath[local[i].Path] = i
+	local := localFiles(p)
+	byPath := make(map[string]int, len(local))
+	for i, f := range local {
+		byPath[f.Path] = i
 	}
 	pairs, missing := crossseed.PairSubset(t.Files, local)
 	if len(missing) > 0 {
