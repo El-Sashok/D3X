@@ -177,10 +177,11 @@ type RowCopy struct {
 
 	hash, contentPath, category string
 	sig                         *Sig
+	match                       *v3x.Match
 }
 
 func (r *Row) asCopy() RowCopy {
-	return RowCopy{Client: r.Client, Path: r.Path, hash: r.hash, contentPath: r.contentPath, category: r.category, sig: r.sig}
+	return RowCopy{Client: r.Client, Path: r.Path, hash: r.hash, contentPath: r.contentPath, category: r.category, sig: r.sig, match: r.Match}
 }
 
 // copies : la copie de la ligne, puis les autres fusionnées dedans.
@@ -716,6 +717,7 @@ func (e *Engine) runScan(ctx context.Context) error {
 		}
 		sameRelease[r.sig.ContentHash] = r
 	}
+	oneRowPerFiche(order, rowOf, rows)
 
 	e.mu.Lock()
 	e.rows = rows
@@ -723,6 +725,44 @@ func (e *Engine) runScan(ctx context.Context) error {
 	e.touch()
 	e.mu.Unlock()
 	return nil
+}
+
+// oneRowPerFiche : une fiche V3X n'est proposée à l'ajout que par une ligne,
+// celle dont la pose est la plus simple (identique, puis noms différents, puis
+// même vidéo ; à égalité, la première). Les autres copies de la fiche
+// deviennent ses copies de secours.
+func oneRowPerFiche(order []string, rowOf, rows map[string]*Row) {
+	rank := map[string]int{StAdd: 0, StRenamed: 1, StSameVideo: 2}
+	live := func(k string) *Row {
+		r := rowOf[k]
+		if r == nil || rows[r.Key] != r || r.Match == nil {
+			return nil
+		}
+		if _, ok := rank[r.Status]; !ok {
+			return nil
+		}
+		return r
+	}
+	best := map[string]*Row{}
+	for _, k := range order {
+		if r := live(k); r != nil {
+			if b := best[r.Match.ID]; b == nil || rank[r.Status] < rank[b.Status] {
+				best[r.Match.ID] = r
+			}
+		}
+	}
+	for _, k := range order {
+		r := live(k)
+		if r == nil {
+			continue
+		}
+		if f := best[r.Match.ID]; f != r {
+			f.Copies += r.Copies
+			f.Alts = append(append(f.Alts, r.asCopy()), r.Alts...)
+			f.Trackers = addHosts(f.Trackers, r.Trackers)
+			delete(rows, r.Key)
+		}
+	}
 }
 
 // sigFromClient : l'empreinte d'un torrent du client, par son .torrent

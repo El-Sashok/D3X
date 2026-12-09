@@ -138,10 +138,19 @@ func (e *Engine) addOne(ctx context.Context, r *Row) (string, string) {
 			if st != StRenamed {
 				break
 			}
-			if ctg := env.Get(c.Client); ctg != nil {
-				cr := r.withCopy(c)
-				st, detail = e.addRenamed(ctx, env, *ctg, &cr)
+			ctg := env.Get(c.Client)
+			if ctg == nil {
+				continue
 			}
+			cr := r.withCopy(c)
+			if c.match != nil && (c.match.Kind == "same_video" || c.match.Kind == "same_file") {
+				cr.Alts, cr.Match = nil, c.match
+				if s2, d2 := e.addSameVideo(ctx, env, *ctg, &cr); s2 != StSameVideo && s2 != StSameVideoNo {
+					st, detail = s2, d2
+				}
+				continue
+			}
+			st, detail = e.addRenamed(ctx, env, *ctg, &cr)
 		}
 		return st, detail
 	}

@@ -21,17 +21,18 @@ func TestSameVideoPicksDirectCopy(t *testing.T) {
 	}
 	e, fq := sameVideoEnv(t, [][]byte{complete, season}, onV3X, []int64{ep + 1, ep + 2}, disk)
 	e.mu.Lock()
-	var first, other *Row
+	if len(e.rows) != 1 {
+		e.mu.Unlock()
+		t.Fatalf("lignes : %d", len(e.rows))
+	}
+	var key string
 	for _, r := range e.rows {
-		if r.Name == "Serie.Integrale" {
-			first = r
-		} else {
-			other = r
+		key = r.Key
+		if len(r.Alts) != 1 {
+			e.mu.Unlock()
+			t.Fatalf("copies de secours : %d", len(r.Alts))
 		}
 	}
-	first.Alts = []RowCopy{other.asCopy()}
-	delete(e.rows, other.Key)
-	key := first.Key
 	e.mu.Unlock()
 	if n, err := e.Apply([]string{key}); err != nil || n != 1 {
 		t.Fatalf("%d %v", n, err)

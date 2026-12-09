@@ -132,6 +132,11 @@ func TestWatchOnlyOwnRow(t *testing.T) {
 	fiche := mkTorrent("Film.2004.MULTi.1080p-GRP", map[string]int64{"Film.2004.MULTi.1080p-GRP/Film.mkv": 300_000_000, "Film.2004.MULTi.1080p-GRP/Film.nfo": 7393}, "https://announce.v3x.club/pk/announce", "")
 	e, _ := scanSameVideo(t, [][]byte{a, b}, fiche)
 	ra := rowNamed(t, e, "Film.2004.MULTi.VFF.1080p-FW")
+	e.mu.Lock()
+	other := *e.rows[ra.Key]
+	other.Key, other.Name, other.Alts = "autre-ligne", "Film.2004.MULTi.VFI.1080p-FW", nil
+	e.rows[other.Key] = &other
+	e.mu.Unlock()
 	rb := rowNamed(t, e, "Film.2004.MULTi.VFI.1080p-FW")
 	if ra.Match == nil || rb.Match == nil || ra.Match.InfoHash != rb.Match.InfoHash {
 		t.Fatalf("les deux copies doivent viser la même fiche : %+v / %+v", ra.Match, rb.Match)
