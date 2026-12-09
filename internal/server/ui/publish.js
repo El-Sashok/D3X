@@ -630,11 +630,11 @@ function renderJob() {
   if (j.seedOnly) setStep("#st-hash", "ok", "Rien à fabriquer : c'est le .torrent de la fiche V3X qui part dans ton client.");
   else if (j.state === "error") setStep("#st-hash", "bad", j.error + (j.folderBusy ? ", puis rouvre la release" : ""));
   else if (j.state === "hashing" && j.reusing) {
-    setStep("#st-hash", "run", j.reuseClient ? ".torrent trouvé dans " + j.reuseClient + " : vérification de " + j.reuseDone + " morceaux sur " + j.reuseTotal : "Recherche du .torrent dans tes clients…");
+    setStep("#st-hash", "run", j.reuseClient ? ".torrent trouvé dans " + j.reuseClient + " : reprise…" : "Recherche du .torrent dans tes clients…");
   } else if (j.state === "hashing") {
     setStep("#st-hash", "run", "Hachage : " + fmtSize(j.hashed) + " sur " + fmtSize(j.total));
   } else setStep("#st-hash", "ok", j.fromCache ? "Repris du cache : ces fichiers ont déjà été hachés." : j.reused ? "Repris du .torrent de ton client." + reuseDetail(j) : "Prêt.");
-  const hashPct = j.reusing ? (j.reuseTotal ? (j.reuseDone / j.reuseTotal) * 100 : 0) : j.total ? (j.hashed / j.total) * 100 : 0;
+  const hashPct = j.reusing ? 0 : j.total ? (j.hashed / j.total) * 100 : 0;
   $("#st-hash-bar").style.width = Math.round(hashPct) + "%";
   $("#st-hash .mini").classList.toggle("hidden", j.state !== "hashing");
 
@@ -1443,7 +1443,7 @@ function renderBar() {
   if (j.state === "publishing") txt = "Publication en cours…";
   else if (pub.policy) txt = "Publication bloquée : " + pub.policy.label;
   else if (miss.length) txt = "Il manque : " + miss.join(", ");
-  else if (j.state === "hashing" && j.reusing) txt = "Fiche prête. Vérification du .torrent de ton client : " + Math.round(j.reuseTotal ? (j.reuseDone / j.reuseTotal) * 100 : 0) + " %";
+  else if (j.state === "hashing" && j.reusing) txt = "Fiche prête. Reprise du .torrent de ton client…";
   else if (j.state === "hashing") txt = "Fiche prête. Le .torrent se termine : " + Math.round((j.hashed / j.total) * 100) + " %";
   else txt = "Tout est prêt.";
   $("#pub-bar-txt").textContent = txt;

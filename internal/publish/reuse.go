@@ -143,44 +143,6 @@ func reusedPlan(p *maketorrent.Plan, t *torrent.Torrent, files []maketorrent.Ent
 	return &q
 }
 
-// sameData relit quelques morceaux de chaque fichier sur la source et les
-// compare aux empreintes de t : files est la liste rendue par reusable. Un
-// fichier plus petit qu'un morceau n'en contient aucun : on relit alors le
-// morceau qui le commence, à cheval sur les fichiers voisins. progress reçoit
-// le nombre de morceaux relus et leur total, au début puis après chaque fichier.
-func sameData(ctx context.Context, src source.Source, t *torrent.Torrent, files []maketorrent.Entry, progress func(done, total int)) bool {
-	count := make([]int, len(t.Files))
-	total := 0
-	for i, f := range t.Files {
-		count[i] = len(t.InnerPieces(f, crossseed.VerifiedPerFile))
-		if count[i] == 0 && f.Size > 0 {
-			count[i] = 1
-		}
-		total += count[i]
-	}
-	progress(0, total)
-	done := 0
-	for i, f := range t.Files {
-		n, err := t.VerifyFile(f, crossseed.VerifiedPerFile, func(off, size int64) ([]byte, error) {
-			return src.ReadAt(ctx, files[i].Abs, off, size)
-		})
-		if err != nil || n < 0 {
-			return false
-		}
-		if f.Size > 0 && len(t.InnerPieces(f, 1)) == 0 {
-			ok, err := t.VerifyFirstPiece(i, func(k int, off, size int64) ([]byte, error) {
-				return src.ReadAt(ctx, files[k].Abs, off, size)
-			})
-			if err != nil || !ok {
-				return false
-			}
-		}
-		done += count[i]
-		progress(done, total)
-	}
-	return true
-}
-
 // cachedReuse rend le .torrent repris gardé pour ce dossier et pour ce torrent
 // du client, s'il s'apparie toujours aux fichiers du dossier.
 func cachedReuse(p *maketorrent.Plan, hash string) *reuse {
@@ -292,16 +254,15 @@ func seedersOf(ctx context.Context, env *crossseed.Env, src source.Source, p *ma
 // reuseFromClients reprend le .torrent du torrent de tes clients qui seede ce
 // dossier (ou ce fichier seul), tel que le client le voit, quel que soit le
 // client, le nom ou la taille de ce torrent : il fait foi. Tous ses fichiers
-// doivent s'apparier à ceux du plan, les fichiers locaux en plus sont laissés
-// hors du .torrent quel que soit leur type ou leur taille, et quelques morceaux
-// de chaque fichier doivent se retrouver sur la source. Le premier qui passe
+// doivent s'apparier à ceux du plan, et les fichiers locaux en plus sont
+// laissés hors du .torrent quel que soit leur type ou leur taille. Le premier qui passe
 // sert à refaire le .torrent avec ses empreintes et ses noms, gardé pour ce
 // torrent tant qu'il seede le dossier ; sinon il faut hacher. Aucune erreur
 // n'est remontée : r vaut nil, et le journal dit pourquoi, sauf pour un job
 // annulé. Un de ces torrents encore en cours arrête tout : busy dit alors quel
 // client et où il en est, et rien n'est repris ni haché. progress reçoit le nom
-// du client dont le .torrent est relu, puis les morceaux relus et leur total.
-func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source, p *maketorrent.Plan, createdBy string, progress func(client string, done, total int)) (r *reuse, busy string) {
+// du client dont le .torrent est repris.
+func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source, p *maketorrent.Plan, createdBy string, progress func(client string)) (r *reuse, busy string) {
 	logf := reuseLogf(ctx, p.Name)
 	seeders, busy := seedersOf(ctx, env, src, p, logf)
 	if busy != "" {
@@ -326,7 +287,8 @@ func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source
 
 // reuseSeeder exporte le .torrent du torrent s et le reprend s'il correspond
 // au dossier ; nil sinon, le journal dit pourquoi.
-func reuseSeeder(ctx context.Context, src source.Source, p *maketorrent.Plan, s seeder, createdBy string, progress func(client string, done, total int), logf func(string, ...any)) *reuse {
+func reuseSeeder(ctx context.Context, src source.Source, p *maketorrent.Plan, s seeder, createdBy string, progress func(client string), logf func(string, ...any)) *reuse {
+	progress(s.target.Name)
 	ectx, ecancel := context.WithTimeout(ctx, reuseClientTimeout)
 	b, err := s.target.Client.Export(ectx, s.e.Hash)
 	ecancel()
@@ -345,10 +307,6 @@ func reuseSeeder(ctx context.Context, src source.Source, p *maketorrent.Plan, s 
 		return nil
 	}
 	q := reusedPlan(p, t, files)
-	if !sameData(ctx, src, t, q.Files, func(done, total int) { progress(s.target.Name, done, total) }) {
-		logf("torrent qui seede ce dossier %s : les données lues ne correspondent pas à ses empreintes", s.e.Hash)
-		return nil
-	}
 	out, err := q.Encode(t.PieceLength, t.Pieces, createdBy)
 	if err != nil {
 		logf("encodage impossible : %v", err)

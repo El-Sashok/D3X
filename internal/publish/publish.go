@@ -83,12 +83,9 @@ type Job struct {
 	TorrentTotal int64 `json:"torrentTotal,omitempty"`
 	TorrentFiles int   `json:"torrentFiles,omitempty"`
 	// Reusing : la reprise est en cours. ReuseClient : le client où le .torrent
-	// a été trouvé (vide tant qu'aucun ne l'est). ReuseDone sur ReuseTotal :
-	// les morceaux relus sur la source, sur ceux à relire.
+	// a été trouvé (vide tant qu'aucun ne l'est).
 	Reusing     bool   `json:"reusing,omitempty"`
 	ReuseClient string `json:"reuseClient,omitempty"`
-	ReuseDone   int    `json:"reuseDone,omitempty"`
-	ReuseTotal  int    `json:"reuseTotal,omitempty"`
 	// ReuseName : le nom racine du .torrent repris, s'il diffère de la release.
 	// ReuseSkipped : les fichiers du dossier laissés hors du .torrent.
 	ReuseName    string   `json:"reuseName,omitempty"`
@@ -401,9 +398,9 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 		m.mu.Lock()
 		j.Reusing = true
 		m.mu.Unlock()
-		r, busy := reuseFromClients(ctx, j.reuseEnv, j.src, j.plan, "D3X "+m.version, func(client string, done, total int) {
+		r, busy := reuseFromClients(ctx, j.reuseEnv, j.src, j.plan, "D3X "+m.version, func(client string) {
 			m.mu.Lock()
-			j.ReuseClient, j.ReuseDone, j.ReuseTotal = client, done, total
+			j.ReuseClient = client
 			m.mu.Unlock()
 		})
 		if ctx.Err() != nil {

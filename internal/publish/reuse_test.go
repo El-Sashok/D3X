@@ -91,7 +91,7 @@ func clientOf(t *testing.T, p *maketorrent.Plan, raw []byte, mut func(e *qbit.To
 }
 
 // noProgress : pour les appels qui ne suivent pas la reprise.
-func noProgress(string, int, int) {}
+func noProgress(string) {}
 
 // fakeOf : le faux client de clientOf, avant d'en faire un client.
 func fakeOf(t *testing.T, p *maketorrent.Plan, raw []byte, mut func(e *qbit.Torrent)) *fakeClient {
@@ -259,38 +259,6 @@ func TestReuseFromOtherClient(t *testing.T) {
 	}
 }
 
-func TestReuseDifferentData(t *testing.T) {
-	j := reuseJob(t, true, reuseSetup{}, func(t *testing.T, p *maketorrent.Plan) []byte {
-		raw := clientTorrent(t, p)
-		other := make([]byte, p.Files[0].Size)
-		rand.New(rand.NewSource(3)).Read(other)
-		if err := os.WriteFile(p.Files[0].Abs, other, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	})
-	if j.Reused {
-		t.Fatal("mêmes noms et tailles mais d'autres données : pas de reprise")
-	}
-}
-
-func TestReuseSmallFileDifferent(t *testing.T) {
-	j := reuseJob(t, true, reuseSetup{nfo: true}, func(t *testing.T, p *maketorrent.Plan) []byte {
-		raw := clientTorrent(t, p)
-		for _, f := range p.Files {
-			if filepath.Ext(f.Abs) == ".nfo" {
-				if err := os.WriteFile(f.Abs, bytes.Repeat([]byte("b"), int(f.Size)), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-		return raw
-	})
-	if j.Reused {
-		t.Fatal("même .nfo de même taille mais d'un autre contenu : pas de reprise")
-	}
-}
-
 func TestReuseFromClientsOtherFileOrder(t *testing.T) {
 	_, dir := twoFiles(t)
 	p := scan(t, dir)
@@ -347,17 +315,6 @@ func TestReuseFromClientsDeadlineIsLogged(t *testing.T) {
 	}
 }
 
-// slowSource : une source locale dont chaque lecture prend du temps.
-type slowSource struct {
-	source.Local
-	delay time.Duration
-}
-
-func (s slowSource) ReadAt(ctx context.Context, p string, off, n int64) ([]byte, error) {
-	time.Sleep(s.delay)
-	return s.Local.ReadAt(ctx, p, off, n)
-}
-
 func TestReuseCached(t *testing.T) {
 	parent, dir := release(t)
 	p := scan(t, dir)
@@ -400,26 +357,6 @@ func TestReuseProgress(t *testing.T) {
 	}
 	if j.ReuseClient != "qBittorrent" {
 		t.Fatalf("client trouvé %q", j.ReuseClient)
-	}
-	if j.ReuseTotal <= 0 || j.ReuseDone != j.ReuseTotal {
-		t.Fatalf("morceaux relus %d sur %d", j.ReuseDone, j.ReuseTotal)
-	}
-}
-
-func TestReuseSlowDiskNotCut(t *testing.T) {
-	old := reuseClientTimeout
-	reuseClientTimeout = 50 * time.Millisecond
-	defer func() { reuseClientTimeout = old }()
-	_, dir := release(t)
-	p := scan(t, dir)
-	c := clientOf(t, p, clientTorrent(t, p), nil)
-	src := slowSource{delay: 40 * time.Millisecond}
-	start := time.Now()
-	if r, _ := reuseFromClients(context.Background(), envOfClient(c), src, p, "test", noProgress); r == nil {
-		t.Fatal("une relecture plus lente que le délai des clients ne doit pas être coupée")
-	}
-	if time.Since(start) <= reuseClientTimeout {
-		t.Fatal("la source n'était pas plus lente que le délai : le test ne prouve rien")
 	}
 }
 

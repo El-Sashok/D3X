@@ -50,7 +50,9 @@ func (e *Engine) waitJob(l *lot, id string, done func(*publish.Job) bool, hard b
 			return j, errNoAnswer
 		}
 		detail := ""
-		if j.State == publish.StHashing {
+		if j.State == publish.StHashing && j.Reusing {
+			detail = "reprise du .torrent du client"
+		} else if j.State == publish.StHashing {
 			detail = "hachage " + strconv.Itoa(int(math.Round(float64(j.Hashed)/float64(max(j.Total, 1))*100))) + " %"
 		}
 		e.progress(fmt.Sprintf("Lot : %d / %d", r.Done+1, r.Total), detail)

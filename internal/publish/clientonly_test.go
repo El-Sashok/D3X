@@ -38,7 +38,7 @@ func TestStartClientReusesWhateverTheSetting(t *testing.T) {
 func TestStartClientNeverHashes(t *testing.T) {
 	j := clientOnlyJob(t, true, func(t *testing.T, p *maketorrent.Plan) []byte {
 		raw := clientTorrent(t, p)
-		other := make([]byte, p.Files[0].Size)
+		other := make([]byte, p.Files[0].Size+1)
 		rand.New(rand.NewSource(3)).Read(other)
 		if err := os.WriteFile(p.Files[0].Abs, other, 0o644); err != nil {
 			t.Fatal(err)
