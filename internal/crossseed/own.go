@@ -80,7 +80,7 @@ func (e *Engine) trackOwnLocked(ev journal.Event) {
 	if ev.At.IsZero() {
 		ev.At = time.Now()
 	}
-	e.own[h] = &ownPub{ID: ev.ID, InfoHash: h, Name: ev.Name, Client: ev.Client, Active: ev.Detail == journal.DetailActive, GoneBefore: ev.Gone, Since: ev.At, Sig: Sig{ContentHash: ev.Content, SizeHash: ev.Sizes, Total: ev.Total}}
+	e.own[h] = &ownPub{ID: ev.ID, InfoHash: h, Name: ev.Name, Client: ev.Client, Active: ev.Detail == journal.DetailActive, GoneBefore: ev.Gone, Since: ev.At, Sig: Sig{Name: ev.Name, ContentHash: ev.Content, SizeHash: ev.Sizes, Total: ev.Total}}
 }
 
 // loadOwn reprend, de l'historique, les publications ni validées ni retirées.
@@ -100,23 +100,37 @@ func (e *Engine) loadOwn() {
 
 // OwnPublication dit si D3X a déjà publié cette release (mêmes fichiers) et
 // n'en a pas fini le suivi : Publier et le Lot la refusent. Rend la fiche.
-func (e *Engine) OwnPublication(contentHash, sizeHash string, total int64) (string, bool) {
+func (e *Engine) OwnPublication(s Sig) (string, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, p := range e.own {
-		if sameFiles(&Sig{ContentHash: contentHash, SizeHash: sizeHash, Total: total}, &p.Sig) {
-			return p.ID, true
-		}
+	if p := e.ownMatchLocked(&s); p != nil {
+		return p.ID, true
 	}
 	return "", false
 }
 
-// sameFiles : mêmes fichiers aux mêmes noms, ou à défaut les mêmes tailles.
-func sameFiles(a, b *Sig) bool {
+// ownMatchLocked : la publication suivie qui a ces fichiers.
+func (e *Engine) ownMatchLocked(s *Sig) *ownPub {
+	for _, p := range e.own {
+		if SameFiles(s, &p.Sig) {
+			return p
+		}
+	}
+	return nil
+}
+
+// SizeMatchMin : en dessous, deux releases de mêmes tailles peuvent l'être par
+// hasard ; au-dessus, des tailles identiques à l'octet près désignent la même
+// release (même seuil que les doublons de taille de V3X).
+const SizeMatchMin = 100 << 20
+
+// SameFiles : mêmes fichiers aux mêmes noms, ou à défaut les mêmes tailles, au-delà
+// de SizeMatchMin ou sous le même nom de release.
+func SameFiles(a, b *Sig) bool {
 	if a.ContentHash != "" && a.ContentHash == b.ContentHash {
 		return true
 	}
-	return a.SizeHash != "" && a.SizeHash == b.SizeHash && a.Total == b.Total
+	return a.SizeHash != "" && a.SizeHash == b.SizeHash && a.Total == b.Total && (a.Total >= SizeMatchMin || sameReleaseName(a.Name, b.Name))
 }
 
 // noteOwnPaths retient où chaque client voit le torrent publié.
@@ -151,12 +165,16 @@ func (e *Engine) ownHashes() map[string]bool {
 	return out
 }
 
+// ownShown : les lignes de « Pas sur V3X », ou celles d'où une publication a pu
+// être faite (retirée de V3X, même vidéo sous une autre forme).
+var ownShown = map[string]bool{StNone: true, StGone: true, StSameVideo: true, StSameVideoNo: true}
+
 // ownOfLocked : la publication de cette ligne « Pas sur V3X ». Le contenu est
 // le même quand la copie est au même endroit que le torrent publié, dans le
 // même client ; sinon quand les fichiers sont les mêmes (copie en liens, autre
 // client).
 func (e *Engine) ownOfLocked(r *Row) *ownPub {
-	if len(e.own) == 0 || r.Status != StNone {
+	if len(e.own) == 0 || !ownShown[r.Status] {
 		return nil
 	}
 	copies := append([]RowCopy{{Client: r.Client, Path: r.contentPath}}, r.Alts...)
@@ -170,12 +188,7 @@ func (e *Engine) ownOfLocked(r *Row) *ownPub {
 	if r.sig == nil {
 		return nil
 	}
-	for _, p := range e.own {
-		if sameFiles(r.sig, &p.Sig) {
-			return p
-		}
-	}
-	return nil
+	return e.ownMatchLocked(r.sig)
 }
 
 func (e *Engine) ownViewLocked(p *ownPub) *Own {
@@ -192,6 +205,15 @@ func (e *Engine) ownViewLocked(p *ownPub) *Own {
 	return o
 }
 
+// seedingLocked : le torrent publié seede, d'après le suivi de son ajout. Un
+// ajout en cours, échoué ou inconnu ne seede pas.
+func (e *Engine) seedingLocked(h string) bool {
+	if e.watches[h] != nil {
+		return false
+	}
+	return e.final[h].Status == StSeeding
+}
+
 // closeOwnLocked met fin au suivi. En ligne : les lignes de cette publication
 // passent dans « Déjà en seed pour V3X ». Sinon elles reviennent à leur état,
 // avec la raison.
@@ -201,7 +223,10 @@ func (e *Engine) closeOwnLocked(p *ownPub, online bool, reason string) {
 			continue
 		}
 		if online {
-			r.Status, r.Idle, r.Detail = StOnV3X, false, ""
+			r.Status, r.Idle, r.Detail = StOnV3X, !e.seedingLocked(p.InfoHash), ""
+			if r.Idle {
+				r.Detail = idleText
+			}
 			r.Match = &v3x.Match{Kind: "self", ID: p.ID, Name: p.Name, InfoHash: p.InfoHash, Size: p.Sig.Total}
 		} else {
 			r.Detail = reason
@@ -232,7 +257,12 @@ func (e *Engine) reconcileOwnLocked() {
 func (e *Engine) ownDue(now time.Time) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return len(e.own) > 0 && now.Sub(e.ownAt) >= ownEvery
+	for _, p := range e.own {
+		if now.Sub(p.Since) > ownMaxAge {
+			return true
+		}
+	}
+	return e.pendingOwnLocked() && now.Sub(e.ownAt) >= ownEvery
 }
 
 // pollOwn demande à V3X, en un seul appel groupé et au plus toutes les
@@ -245,7 +275,11 @@ func (e *Engine) pollOwn(now time.Time) {
 	var pend []*ownPub
 	for _, p := range e.own {
 		if now.Sub(p.Since) > ownMaxAge {
-			e.closeOwnLocked(p, false, "fiche ni validée ni retirée en 30 jours : D3X ne la suit plus")
+			reason := "fiche ni validée ni retirée en 30 jours : D3X ne la suit plus"
+			if p.Active {
+				reason = "fiche toujours pas en seed au bout de 30 jours : D3X ne la suit plus"
+			}
+			e.closeOwnLocked(p, false, reason)
 		} else if !p.Active {
 			pend = append(pend, p)
 		}

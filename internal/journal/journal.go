@@ -29,6 +29,8 @@ type Event struct {
 	Sizes   string `json:"sizes,omitempty"`
 	Total   int64  `json:"total,omitempty"`
 	Gone    bool   `json:"gone,omitempty"`
+	// Bytes : pour un refus de pose, ce que « Compléter depuis V3X » téléchargerait.
+	Bytes int64 `json:"bytes,omitempty"`
 }
 
 // Détail d'un événement « published » : l'état de la fiche à l'envoi.

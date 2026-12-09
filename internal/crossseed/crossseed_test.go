@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -59,7 +60,13 @@ func mkTorrent(name string, files map[string]int64, tracker string, src string) 
 	const pl = int64(1 << 20)
 	var list []bencode.Value
 	var total int64
-	for p, n := range files {
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		n := files[p]
 		parts := []bencode.Value{}
 		for _, s := range strings.Split(p, "/") {
 			parts = append(parts, []byte(s))

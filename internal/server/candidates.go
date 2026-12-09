@@ -321,7 +321,7 @@ type policyHit struct {
 // detagMinSize : en dessous, deux releases différentes peuvent avoir la même
 // taille par hasard ; au-dessus, une taille identique à l'octet près désigne
 // la même release (même seuil que les doublons de taille de V3X).
-const detagMinSize = 100 << 20
+const detagMinSize = crossseed.SizeMatchMin
 
 // lastToken : le dernier mot du nom, sans extension ni titre entre
 // parenthèses en fin de nom.

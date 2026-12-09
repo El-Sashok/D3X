@@ -123,15 +123,13 @@ func completable(t *torrent.Torrent, missing []torrent.File) (int64, float64, bo
 	return bytes, minP, true
 }
 
-// toDownload : les octets que le client devra télécharger pour les fichiers
-// manquants (leurs morceaux, entiers même à cheval sur un fichier présent),
-// sans plafond, et la vérification attendue. Faux quand tout serait à
-// télécharger.
-func toDownload(t *torrent.Torrent, missing []torrent.File) (int64, float64, bool) {
-	if t.PieceLength <= 0 || t.Total <= 0 {
-		return 0, 0, false
-	}
+// downloadPieces : les morceaux que le client télécharge pour les fichiers
+// manquants, entiers même à cheval sur un fichier présent.
+func downloadPieces(t *torrent.Torrent, missing []torrent.File) map[int64]bool {
 	pieces := map[int64]bool{}
+	if t.PieceLength <= 0 {
+		return pieces
+	}
 	for _, f := range missing {
 		if f.Size <= 0 {
 			continue
@@ -140,8 +138,19 @@ func toDownload(t *torrent.Torrent, missing []torrent.File) (int64, float64, boo
 			pieces[i] = true
 		}
 	}
+	return pieces
+}
+
+// toDownload : les octets que le client devra télécharger pour les fichiers
+// manquants (leurs morceaux, entiers même à cheval sur un fichier présent),
+// sans plafond, et la vérification attendue. Faux quand tout serait à
+// télécharger.
+func toDownload(t *torrent.Torrent, missing []torrent.File) (int64, float64, bool) {
+	if t.PieceLength <= 0 || t.Total <= 0 {
+		return 0, 0, false
+	}
 	var bytes int64
-	for i := range pieces {
+	for i := range downloadPieces(t, missing) {
 		bytes += min(t.PieceLength, t.Total-i*t.PieceLength)
 	}
 	if bytes >= t.Total {
@@ -772,7 +781,7 @@ func (e *Engine) addLibrary(ctx context.Context, r *LibRow) (string, string) {
 			return StFailed, err.Error()
 		}
 		if r.minProgress > 0 {
-			e.allowMissing(hash, r.minProgress)
+			e.allowMissing(hash, r.minProgress, 0)
 			return StChecking, fmt.Sprintf("liens dans « %s » : après la vérification, le client télécharge %s, puis seede", dir, map[bool]string{true: "le petit fichier manquant", false: fmt.Sprintf("les %d petits fichiers manquants", len(r.Missing))}[len(r.Missing) == 1])
 		}
 		return StChecking, fmt.Sprintf("liens dans « %s » : ta médiathèque n'est pas touchée", dir)

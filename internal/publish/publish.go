@@ -954,6 +954,11 @@ func onMachine(src source.Source, host string) bool {
 	return strings.EqualFold(label, host)
 }
 
+// jobSig : l'empreinte des fichiers de la tâche.
+func jobSig(j *Job) crossseed.Sig {
+	return crossseed.Sig{Name: j.Name, ContentHash: j.plan.ContentHash, SizeHash: j.plan.SizeHash, Total: j.plan.Total}
+}
+
 // Publish envoie la release au site puis la met en seed. fields : les champs
 // de la fiche (mêmes noms que la page d'upload du site).
 func (m *Manager) Publish(id string, fields map[string]string) error {
@@ -978,9 +983,18 @@ func (m *Manager) PublishCtx(parent context.Context, id string, fields map[strin
 		}
 		return errors.New("cette publication n'est plus disponible")
 	}
-	if fiche, ok := m.engine.OwnPublication(j.plan.ContentHash, j.plan.SizeHash, j.plan.Total); ok {
+	sig := jobSig(j)
+	if fiche, ok := m.engine.OwnPublication(sig); ok {
 		m.mu.Unlock()
 		return errors.New("D3X a déjà publié cette release : sa fiche " + v3x.TorrentURL(fiche) + " n'est pas encore en seed pour V3X")
+	}
+	for _, o := range m.jobs {
+		if o != j && (o.State == StPublishing || o.State == StSeeding) && o.plan != nil {
+			if os := jobSig(o); crossseed.SameFiles(&sig, &os) {
+				m.mu.Unlock()
+				return errors.New("cette release est déjà en cours d'envoi ou de mise en seed : attends la fin de la première publication")
+			}
+		}
 	}
 	j.State, j.Error, j.ErrorBody = StPublishing, "", ""
 	raw, name, clientID := j.raw, j.Name, j.Client

@@ -173,6 +173,8 @@ type fakeSite struct {
 	pending bool
 	// uploads : envois reçus par un faux site écrit pour un test.
 	uploads atomic.Int32
+	// gate : tant qu'il n'est pas fermé, l'envoi attend.
+	gate chan struct{}
 }
 
 func newFakeSite(t *testing.T) *fakeSite {
@@ -182,6 +184,9 @@ func newFakeSite(t *testing.T) *fakeSite {
 		case r.URL.Path == "/api/d3x/match":
 			io.WriteString(w, `{"results":[{"key":"0","match":null}]}`)
 		case r.URL.Path == "/api/torrents":
+			if s.gate != nil {
+				<-s.gate
+			}
 			if s.refuse {
 				w.WriteHeader(http.StatusBadRequest)
 				io.WriteString(w, `{"error":"nfo_required"}`)

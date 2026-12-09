@@ -77,6 +77,36 @@ func PairSubset(v, local []torrent.File) (pairs []client.Rename, missing []torre
 	return pairs, missing
 }
 
+// guardPaired : le client réécrit, avec les données de la fiche, la part de chaque
+// fichier apparié qui tombe dans un morceau à télécharger. Un fichier dont
+// aucun morceau n'est vérifié (tous sont à télécharger) pourrait être réécrit
+// sans qu'on sache s'il a le même contenu, l'original d'un lien physique
+// compris : il passe des fichiers appariés aux fichiers manquants.
+func guardPaired(t *torrent.Torrent, pairs []client.Rename, missing []torrent.File) ([]client.Rename, []torrent.File) {
+	dl := downloadPieces(t, missing)
+	if len(dl) == 0 {
+		return pairs, missing
+	}
+	byIndex := map[int]torrent.File{}
+	for _, f := range t.Files {
+		byIndex[f.Index] = f
+	}
+	var kept []client.Rename
+	for _, p := range pairs {
+		f := byIndex[p.Index]
+		verified := f.Size <= 0
+		for i := f.Offset / t.PieceLength; !verified && f.Size > 0 && i <= (f.Offset+f.Size-1)/t.PieceLength; i++ {
+			verified = !dl[i]
+		}
+		if verified {
+			kept = append(kept, p)
+		} else {
+			missing = append(missing, f)
+		}
+	}
+	return kept, missing
+}
+
 // biggestPaired : le plus gros fichier de la release V3X (la vidéo) est bien
 // un de ceux de ta copie.
 func biggestPaired(v []torrent.File, pairs []client.Rename) bool {
@@ -185,7 +215,7 @@ func freeFor(targets []string, local []torrent.File, lookup lookupFunc) error {
 	}
 	for _, rel := range targets {
 		if localSet[strings.ToLower(rel)] {
-			return &FinalError{"« " + rel + " » existe déjà dans ta copie, avec un autre contenu : le télécharger l'écraserait"}
+			return &finalError{"« " + rel + " » existe déjà dans ta copie, avec un autre contenu : le télécharger l'écraserait"}
 		}
 		exists, supported, err := lookup(rel)
 		if err != nil {
@@ -201,39 +231,54 @@ func freeFor(targets []string, local []torrent.File, lookup lookupFunc) error {
 	return nil
 }
 
-// FinalError : un refus que rien ne changera tout seul (la vidéo de la fiche
+// finalError : un refus que rien ne changera tout seul (la vidéo de la fiche
 // absente de ta copie, des fichiers qui ne sont pas des annexes, un nom pris
 // par un fichier de ta copie) : la ligne ne se retente pas.
-type FinalError struct{ Reason string }
+type finalError struct{ Reason string }
 
-func (e *FinalError) Error() string { return e.Reason }
+func (e *finalError) Error() string { return e.Reason }
 
 // incompleteError : refus définitif parce qu'il manque à ta copie plus que de
 // petites annexes. bytes : ce que « Compléter depuis V3X » téléchargerait, 0
 // quand rien de la fiche n'est apparié à ta copie.
 type incompleteError struct {
-	*FinalError
+	*finalError
 	bytes int64
 }
 
-func (e *incompleteError) Unwrap() error { return e.FinalError }
+func (e *incompleteError) Unwrap() error { return e.finalError }
 
-// incomplete : le refus définitif reason, avec ce que compléter téléchargerait.
-func incomplete(t *torrent.Torrent, pairs []client.Rename, missing []torrent.File, reason string) error {
-	ie := &incompleteError{FinalError: &FinalError{reason}}
-	if len(pairs) > 0 {
-		if b, _, ok := toDownload(t, missing); ok {
-			ie.bytes = b
-		}
+// incomplete : le refus définitif reason. bytes : ce que « Compléter depuis
+// V3X » téléchargerait, 0 quand rien de la fiche n'est apparié à ta copie ou
+// qu'aucune stratégie de pose ne convient (la raison s'ajoute alors).
+func (e *Engine) incomplete(ctx context.Context, tg Target, cfg *config.Config, t *torrent.Torrent, save, self string, local []torrent.File, pairs []client.Rename, missing []torrent.File, all []client.Torrent, reason string) error {
+	ie := &incompleteError{finalError: &finalError{reason}}
+	b, _, ok := toDownload(t, missing)
+	if len(pairs) == 0 || !ok {
+		return ie
 	}
+	if _, err := e.planPlace(ctx, tg, cfg, e.linkerFor(cfg, tg), t, save, self, local, pairs, missing, all); err != nil {
+		ie.Reason += " ; « Compléter depuis V3X » est impossible : " + placeReason(err)
+		return ie
+	}
+	ie.bytes = b
 	return ie
 }
 
-// IsFinal dit si err est un refus définitif (un *FinalError). Toute autre
+// placeReason : le texte d'un refus de planPlace.
+func placeReason(err error) string {
+	var le *LinkError
+	if errors.As(err, &le) {
+		return le.Reason
+	}
+	return err.Error()
+}
+
+// isFinal dit si err est un refus définitif (un *finalError). Toute autre
 // erreur est réglable : emplacement occupé, disque invérifiable, client qui ne
 // renomme pas, liens impossibles, client injoignable.
-func IsFinal(err error) bool {
-	var fe *FinalError
+func isFinal(err error) bool {
+	var fe *finalError
 	return errors.As(err, &fe)
 }
 
@@ -254,7 +299,7 @@ type sameVideoCand struct {
 }
 
 // prepareCopy : ce qu'il faut pour poser t sur la copie cr, ou le refus
-// (un *FinalError quand il est définitif). complete : poser la fiche même si
+// (un *finalError quand il est définitif). complete : poser la fiche même si
 // des fichiers qui ne sont pas des annexes manquent, le client les télécharge.
 func (e *Engine) prepareCopy(ctx context.Context, env *Env, tg Target, cr Row, t *torrent.Torrent, complete bool) (*sameVideoCand, error) {
 	q, cfg := tg.Client, WithCategory(env.Cfg, cr.category)
@@ -283,27 +328,34 @@ func (e *Engine) prepareCopy(ctx context.Context, env *Env, tg Target, cr Row, t
 		return nil, errors.New("emplacement de ta copie introuvable dans le client")
 	}
 	pairs, missing := PairSubset(t.Files, local)
+	pairs, missing = guardPaired(t, pairs, missing)
 	var minP float64
 	var dl int64
+	var reason string
 	switch {
 	case complete:
 		b, p, ok := toDownload(t, missing)
 		if len(pairs) == 0 || !ok {
-			return nil, &FinalError{"aucun fichier de la release V3X n'a d'équivalent de même taille dans ta copie"}
+			return nil, &finalError{"aucun fichier de la release V3X n'a d'équivalent de même taille dans ta copie"}
 		}
-		minP, dl = p, b
+		if len(missing) > 0 {
+			minP, dl = p, b
+		}
 	case !biggestPaired(t.Files, pairs):
-		return nil, incomplete(t, pairs, missing, "la vidéo de la release V3X n'a pas d'équivalent de même taille dans ta copie")
+		reason = "la vidéo de la release V3X n'a pas d'équivalent de même taille dans ta copie"
 	case len(missing) > 0:
 		_, p, ok := completable(t, missing)
 		if !ok {
-			return nil, incomplete(t, pairs, missing, fmt.Sprintf("il manque à ta copie %d fichier%s de la release V3X, pas seulement de petites annexes (.nfo, image, sous-titre) : ajout impossible", len(missing), plural(len(missing))))
+			reason = fmt.Sprintf("il manque à ta copie %d fichier%s de la release V3X, pas seulement de petites annexes (.nfo, image, sous-titre) : ajout impossible", len(missing), plural(len(missing)))
 		}
 		minP = p
 	}
 	all, err := q.List(ctx, nil)
 	if err != nil {
 		return nil, err
+	}
+	if reason != "" {
+		return nil, e.incomplete(ctx, tg, cfg, t, save, cr.contentPath, local, pairs, missing, all, reason)
 	}
 	plan, err := e.planPlace(ctx, tg, cfg, e.linkerFor(cfg, tg), t, save, cr.contentPath, local, pairs, missing, all)
 	if err != nil {
@@ -322,17 +374,27 @@ func (e *Engine) prepareCopy(ctx context.Context, env *Env, tg Target, cr Row, t
 // physiques dans le dossier de liens. Quand plusieurs copies correspondent à
 // la fiche, la pose la plus simple l'emporte, et une copie refusée pour une
 // raison réglable laisse la place à la suivante. Le refus rendu est définitif
-// (StSameVideoNo) quand toutes les copies le sont. Quand r.completing, la
+// (StSameVideoNo) quand toutes les copies le sont. Quand r.completeMax > 0, la
 // fiche est posée même s'il manque à la copie plus que de petites annexes :
-// c'est le choix du membre, jamais celui de D3X. Un refus définitif pour ce
-// motif, avec au moins un seeder sur la fiche, laisse dans r.Complete ce que
-// compléter téléchargerait.
+// c'est le choix du membre, jamais celui de D3X, et la copie qui télécharge le
+// moins passe d'abord, aucune ne télécharge plus que completeMax. Un refus
+// réglable laisse alors la ligne en StSameVideoNo avec son bouton. Un refus
+// définitif pour ce motif, avec au moins un seeder sur la fiche, laisse dans
+// r.Complete ce que compléter téléchargerait.
 func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) (string, string) {
 	m := r.Match
+	complete, kept := r.completeMax > 0, r.Complete
 	r.Complete = 0
+	retry := func(msg string) (string, string) {
+		if complete {
+			r.Complete = kept
+			return StSameVideoNo, msg
+		}
+		return StSameVideo, msg
+	}
 	raw, err := env.V3X.DownloadTorrent(ctx, &v3x.Retry{}, m.ID)
 	if err != nil {
-		return StSameVideo, err.Error()
+		return retry(err.Error())
 	}
 	t, err := torrent.Parse(raw)
 	if err != nil {
@@ -354,15 +416,24 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 			}
 			ctg = *p
 		}
-		cand, err := e.prepareCopy(ctx, env, ctg, r.withCopy(c), t, r.completing)
+		cand, err := e.prepareCopy(ctx, env, ctg, r.withCopy(c), t, complete)
 		if err != nil {
 			refusals = append(refusals, err)
 			continue
 		}
 		cands = append(cands, cand)
 	}
-	sort.SliceStable(cands, func(i, j int) bool { return cands[i].plan.kind < cands[j].plan.kind })
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].dl != cands[j].dl {
+			return cands[i].dl < cands[j].dl
+		}
+		return cands[i].plan.kind < cands[j].plan.kind
+	})
 	for _, c := range cands {
+		if complete && c.dl > r.completeMax {
+			refusals = append(refusals, errors.New("cette copie téléchargerait "+humanSize(c.dl)+", plus que les "+humanSize(r.completeMax)+" annoncés"))
+			continue
+		}
 		hash, detail, err := e.PlaceOnCopy(ctx, c.tg, c.cfg, e.linkerFor(c.cfg, c.tg), r.Key, m.ID, raw, t, c.save, c.row.contentPath, c.local, c.pairs, c.missing, c.all)
 		if err != nil {
 			var le *LinkError
@@ -379,13 +450,8 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 			return StFailed, err.Error()
 		}
 		if c.minP > 0 {
-			e.allowMissing(hash, c.minP)
-			n := len(c.missing)
-			if c.dl > 0 {
-				detail += " ; après la vérification, le client télécharge " + humanSize(c.dl) + " depuis V3X (ce qui manque à ta copie), puis seede"
-			} else {
-				detail += map[bool]string{true: " ; après la vérification, le client télécharge le petit fichier manquant, puis seede", false: fmt.Sprintf(" ; après la vérification, le client télécharge les %d petits fichiers manquants, puis seede", n)}[n == 1]
-			}
+			e.allowMissing(hash, c.minP, c.dl)
+			detail += downloadText(c.dl, len(c.missing))
 		}
 		if len(copies) > 1 && c.row.Path != "" {
 			detail += " (copie « " + c.row.Path + " »)"
@@ -393,8 +459,8 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 		return StChecking, detail
 	}
 	for _, err := range refusals {
-		if !IsFinal(err) {
-			return StSameVideo, err.Error()
+		if !isFinal(err) {
+			return retry(err.Error())
 		}
 	}
 	var best *incompleteError
@@ -412,6 +478,18 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 	}
 	r.Complete = best.bytes
 	return StSameVideoNo, best.Error()
+}
+
+// downloadText : ce que le client télécharge après la vérification, pour n
+// fichiers manquants dont dl octets sont à télécharger (0 : de petites annexes).
+func downloadText(dl int64, n int) string {
+	switch {
+	case dl > 0:
+		return " ; après la vérification, le client télécharge " + humanSize(dl) + " depuis V3X (ce qui manque à ta copie), puis seede"
+	case n == 1:
+		return " ; après la vérification, le client télécharge le petit fichier manquant, puis seede"
+	}
+	return fmt.Sprintf(" ; après la vérification, le client télécharge les %d petits fichiers manquants, puis seede", n)
 }
 
 // placeKind : la stratégie retenue par planPlace.
@@ -509,8 +587,8 @@ func (e *Engine) planPlace(ctx context.Context, tg Target, cfg *config.Config, l
 		return copyPlan{kind: placeLinked}, nil
 	}
 	if renErr != nil {
-		if IsFinal(renErr) {
-			return copyPlan{}, &FinalError{renErr.Error() + " : ajout à faire à la main"}
+		if isFinal(renErr) {
+			return copyPlan{}, &finalError{renErr.Error() + " : ajout à faire à la main"}
 		}
 		return copyPlan{}, errors.New(renErr.Error() + " : ajout à faire à la main")
 	}

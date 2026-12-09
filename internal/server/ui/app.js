@@ -1115,7 +1115,11 @@ function canAdd(r) {
 
 // Release que D3X vient de publier : son état, tant que la fiche n'est pas en seed pour V3X.
 function ownLabel(o) {
-  if (o.state === "checking") return o.progress >= 1 && o.detail ? "Publiée · " + o.detail : "Publiée · vérification du client " + Math.round(o.progress * 100) + " %";
+  if (o.state === "checking") {
+    const p = o.progress || 0;
+    if (p >= 1 && o.detail) return "Publiée · " + o.detail;
+    return "Publiée · vérification du client " + (p > 0 ? Math.round(p * 100) + " %" : "en attente");
+  }
   if (o.state === "failed") return "Publiée · vérification incomplète";
   if (o.state === "pending") return "Publiée · en attente de validation";
   return "Publiée";
@@ -1631,7 +1635,10 @@ function rowEl(r) {
   }
   if (r.copies > 1) {
     const c = el("span", "copies", "×" + r.copies);
-    c.title = r.copies + " copies identiques dans " + (multiClients() ? "tes clients" : "ton client") + " : une seule suffit pour seeder sur V3X";
+    const where = multiClients() ? "tes clients" : "ton client";
+    c.title = r.status === "none"
+      ? r.copies + " copies identiques dans " + where + " : une seule suffit pour seeder sur V3X"
+      : r.copies + " copies de cette fiche V3X dans " + where + " (identiques ou sous une autre forme) : D3X pose la fiche sur la plus simple, les autres servent de secours";
     name.append(c);
   }
   if (multiClients() && r.clientName) {
@@ -1730,8 +1737,9 @@ function rowEl(r) {
     b.addEventListener("click", () => publishRow(r, b));
     box.append(b);
   }
-  if (ignorable(r)) {
-    const ignored = ignoredSet().has(r.key);
+  const wasIgnored = ignoredSet().has(r.key);
+  if (ignorable(r) || (r.own && wasIgnored)) {
+    const ignored = wasIgnored;
     const b = el("button", "btn small", ignored ? "Ne plus ignorer" : "Ignorer");
     b.type = "button";
     b.title = ignored
@@ -1868,7 +1876,7 @@ async function applySelected() {
   const btn = $("#apply");
   btn.disabled = true;
   try {
-    const r = await api("/ui/apply", { keys });
+    const r = await api("/ui/apply", { keys, ignored: [...ignoredSet()] });
     ui.selected.clear();
     toast(r.queued + " " + plural(r.queued, "release mise", "releases mises") + " en file. Ton client les vérifie une par une.", "ok");
     poll();
@@ -1879,10 +1887,10 @@ async function applySelected() {
   }
 }
 
-async function retryRow(r, btn) {
+async function queueRow(r, btn, extra) {
   btn.disabled = true;
   try {
-    await api("/ui/apply", { keys: [r.key] });
+    await api("/ui/apply", { keys: [r.key], ignored: [...ignoredSet()], ...extra });
     poll();
   } catch (e) {
     btn.disabled = false;
@@ -1890,15 +1898,12 @@ async function retryRow(r, btn) {
   }
 }
 
+async function retryRow(r, btn) {
+  return queueRow(r, btn, {});
+}
+
 async function completeRow(r, btn) {
-  btn.disabled = true;
-  try {
-    await api("/ui/apply", { keys: [r.key], complete: true });
-    poll();
-  } catch (e) {
-    btn.disabled = false;
-    if (e.message !== "session") toast(e.message, "bad");
-  }
+  return queueRow(r, btn, { complete: true, bytes: { [r.key]: r.completeBytes } });
 }
 
 async function recheckRow(r, btn) {
@@ -1927,7 +1932,7 @@ async function removeRow(r, btn) {
 
 // ---------- historique ----------
 
-const KIND = { crossseed: "En seed", crossseed_failed: "Laissé à l'arrêt", removed: "Retiré" };
+const KIND = { crossseed: "En seed", crossseed_failed: "Laissé à l'arrêt", removed: "Retiré", refused: "Pose refusée", refused_final: "Pose impossible", published_online: "Fiche validée", published_gone: "Fiche retirée" };
 
 async function loadHistory() {
   const ul = $("#history");
@@ -1939,6 +1944,7 @@ async function loadHistory() {
       return;
     }
     for (const e of r.events) {
+      if (e.kind === "refused_clear") continue;
       const li = el("li");
       const t = el("time", null, new Date(e.at).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" }));
       t.dateTime = e.at;

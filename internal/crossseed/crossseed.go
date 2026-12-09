@@ -150,7 +150,7 @@ type Row struct {
 	contentPath string
 	category    string // catégorie de la copie dans son client (modèle {cat})
 	sig         *Sig
-	completing  bool // ajout demandé en mode « Compléter depuis V3X »
+	completeMax int64 // octets annoncés au membre pour « Compléter depuis V3X » : 0 hors de ce mode
 }
 
 // Torrent V3X à l'arrêt ou incomplet dans le client : la ligne reste dans
@@ -243,6 +243,9 @@ type watch struct {
 	// MinProgress : démarre dès cette vérification atteinte, sous 100 %
 	// (release de la médiathèque à compléter) ; 0 = 100 % exigé.
 	MinProgress float64 `json:"minProgress,omitempty"`
+	// Download : les octets que le client télécharge pour cette vérification
+	// (release complétée depuis V3X), 0 pour de petites annexes.
+	Download int64 `json:"download,omitempty"`
 	// Absent de la liste du client depuis ce moment : « retiré » seulement
 	// après missGrace (un client qui redémarre répond un temps sans ses
 	// torrents ; exodius19, 21/10/26, Transmission en conteneur).
@@ -270,6 +273,8 @@ type Engine struct {
 	own      map[string]*ownPub    // publications de D3X pas encore en seed, par info-hash
 	ownAt    time.Time             // dernier appel à V3X pour les fiches en attente
 	final    map[string]WatchState // dernier état connu des ajouts terminés
+	refused  map[string]*refusal   // refus de pose gardés, par clé de ligne
+	ignored  map[string]bool       // lignes ignorées par la page
 	cancel   context.CancelFunc
 	applying bool
 	linker   Linker
@@ -287,9 +292,10 @@ type Engine struct {
 
 // New crée le moteur et reprend la surveillance des ajouts en cours.
 func New(c Clients) *Engine {
-	e := &Engine{clients: c, rows: map[string]*Row{}, watches: map[string]*watch{}, own: map[string]*ownPub{}, final: map[string]WatchState{}, scan: Progress{Phase: "idle"}}
+	e := &Engine{clients: c, rows: map[string]*Row{}, watches: map[string]*watch{}, own: map[string]*ownPub{}, final: map[string]WatchState{}, refused: map[string]*refusal{}, scan: Progress{Phase: "idle"}}
 	e.loadWatches()
 	e.loadOwn()
+	e.loadRefused()
 	go e.watchLoop()
 	return e
 }
@@ -682,33 +688,14 @@ func (e *Engine) runScan(ctx context.Context) error {
 		}
 	}
 
-	// Plusieurs copies identiques rangées à des endroits différents (une par
-	// tracker, ou une par client) trouvent la même release V3X : une seule
-	// ligne, la première copie (celle du premier client qui l'a) servira à
-	// l'ajout, les autres sont comptées.
-	firstOf := map[string]*Row{}
-	for _, k := range order {
-		r := rowOf[k]
-		if r == nil || r.Match == nil || (r.Status != StAdd && r.Status != StRenamed) {
-			continue
-		}
-		if f := firstOf[r.Match.ID]; f != nil {
-			f.Copies += r.Copies
-			f.Alts = append(append(f.Alts, r.asCopy()), r.Alts...)
-			f.Trackers = addHosts(f.Trackers, r.Trackers)
-			delete(rows, r.Key)
-			continue
-		}
-		firstOf[r.Match.ID] = r
-	}
-	// Pas sur V3X : de même, une release seedée plusieurs fois (un torrent par
+	// Pas sur V3X : une release seedée plusieurs fois (un torrent par
 	// tracker, sur des liens physiques) n'apparaît qu'une fois, avec son nombre
 	// de copies, au lieu d'une ligne par torrent (exodius19, 21/10/26). Mêmes
 	// noms et mêmes tailles de fichiers = même release.
 	sameRelease := map[string]*Row{}
 	for _, k := range order {
 		r := rowOf[k]
-		if r == nil || r.sig == nil || r.sig.ContentHash == "" || (r.Status != StNone && r.Status != StSameVideo) {
+		if r == nil || r.sig == nil || r.sig.ContentHash == "" || r.Status != StNone {
 			continue
 		}
 		if f := sameRelease[r.sig.ContentHash]; f != nil {
@@ -725,6 +712,7 @@ func (e *Engine) runScan(ctx context.Context) error {
 	e.mu.Lock()
 	e.rows = rows
 	e.reconcileOwnLocked()
+	e.applyRefusalsLocked(rows)
 	e.touch()
 	e.mu.Unlock()
 	return nil

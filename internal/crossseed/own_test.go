@@ -84,10 +84,10 @@ func TestOwnPublicationRowState(t *testing.T) {
 		}
 	}
 
-	if id, ok := e.OwnPublication("ch1", "tch1", 5000); !ok || id != "fiche-1" {
+	if id, ok := e.OwnPublication(Sig{ContentHash: "ch1", SizeHash: "tch1", Total: 5000}); !ok || id != "fiche-1" {
 		t.Fatalf("publication refusée côté serveur attendue, reçu %q %v", id, ok)
 	}
-	if _, ok := e.OwnPublication("autre-contenu", "tautre-contenu", 5000); ok {
+	if _, ok := e.OwnPublication(Sig{ContentHash: "autre-contenu", SizeHash: "tautre-contenu", Total: 5000}); ok {
 		t.Fatal("un autre contenu ne doit pas être refusé")
 	}
 
@@ -150,7 +150,7 @@ func TestOwnPublicationActiveMovesToSeeding(t *testing.T) {
 	if e.State().Scan.Phase != "idle" {
 		t.Fatalf("aucune analyse ne devait tourner : %q", e.State().Scan.Phase)
 	}
-	if _, ok := e.OwnPublication(pp.ContentHash, pp.SizeHash, pp.Total); ok {
+	if _, ok := e.OwnPublication(Sig{ContentHash: pp.ContentHash, SizeHash: pp.SizeHash, Total: pp.Total}); ok {
 		t.Fatal("la publication ne doit plus être suivie")
 	}
 }
@@ -266,7 +266,7 @@ func TestOwnPublicationSurvivesRestart(t *testing.T) {
 		journal.Add(ev)
 	}
 	e := New(offline())
-	if _, ok := e.OwnPublication("ch-a", "tch-a", 5000); !ok {
+	if _, ok := e.OwnPublication(Sig{ContentHash: "ch-a", SizeHash: "tch-a", Total: 5000}); !ok {
 		t.Fatal("publication en attente perdue")
 	}
 	e.mu.Lock()
@@ -281,5 +281,95 @@ func TestOwnPublicationSurvivesRestart(t *testing.T) {
 	}
 	if r := ownRow(t, again, "ligne-b"); r.Own != nil {
 		t.Fatalf("fiche validée encore suivie : %+v", r.Own)
+	}
+}
+
+func TestOwnOnlineButNotSeedingIsIdle(t *testing.T) {
+	isolatedConfig(t)
+	e := New(offline())
+	cases := []struct {
+		name   string
+		setup  func(e *Engine, hash string)
+		idle   bool
+		detail string
+	}{
+		{"en vérification", func(e *Engine, h string) { e.Watch("c1", "pub:1", "Film", "fiche-1", h) }, true, idleText},
+		{"seed échoué", func(e *Engine, h string) { e.mu.Lock(); e.final[h] = WatchState{Status: StFailed}; e.mu.Unlock() }, true, idleText},
+		{"rien de connu", func(e *Engine, h string) {}, true, idleText},
+		{"en seed", func(e *Engine, h string) { e.mu.Lock(); e.final[h] = WatchState{Status: StSeeding}; e.mu.Unlock() }, false, ""},
+	}
+	for i, tc := range cases {
+		hash := strings.Repeat(string(rune('a'+i)), 40)
+		id := "fiche-" + tc.name
+		e.TrackPublished(ownEvent(id, hash, "ch"+tc.name, false))
+		putRow(e, tc.name, "ch"+tc.name, "/data/"+tc.name)
+		tc.setup(e, hash)
+		e.mu.Lock()
+		e.closeOwnLocked(e.own[hash], true, "")
+		e.mu.Unlock()
+		if r := ownRow(t, e, tc.name); r.Status != StOnV3X || r.Idle != tc.idle || r.Detail != tc.detail {
+			t.Fatalf("%s : %s, idle %v : %q", tc.name, r.Status, r.Idle, r.Detail)
+		}
+	}
+}
+
+func TestOwnShownOnGoneAndSameVideoRows(t *testing.T) {
+	isolatedConfig(t)
+	e := New(offline())
+	e.TrackPublished(ownEvent("fiche-1", strings.Repeat("a", 40), "ch1", false))
+	for _, st := range []string{StGone, StSameVideo, StSameVideoNo, StNone, StOnV3X, StAdd} {
+		putRow(e, st, "ch1", "/data/"+st)
+		e.mu.Lock()
+		e.rows[st].Status = st
+		e.mu.Unlock()
+		want := st == StGone || st == StSameVideo || st == StSameVideoNo || st == StNone
+		if r := ownRow(t, e, st); (r.Own != nil) != want {
+			t.Fatalf("%s : publication %+v, attendue %v", st, r.Own, want)
+		}
+	}
+}
+
+func TestOwnSmallReleaseNotFalsePositive(t *testing.T) {
+	isolatedConfig(t)
+	e := New(offline())
+	ev := ownEvent("fiche-1", strings.Repeat("a", 40), "ch1", false)
+	ev.Name, ev.Total = "Petit.Livre.Fictif", 5000
+	e.TrackPublished(ev)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	big := ev
+	big.InfoHash, big.Name, big.Total = strings.Repeat("b", 40), "Gros.Film.Fictif", 5<<30
+	e.trackOwnLocked(big)
+	cases := []struct {
+		name string
+		sig  Sig
+		want bool
+	}{
+		{"mêmes tailles, autre petit livre", Sig{Name: "Autre.Livre.Fictif", ContentHash: "autre", SizeHash: "tch1", Total: 5000}, false},
+		{"mêmes tailles, même nom à la casse près", Sig{Name: "petit livre fictif", ContentHash: "autre", SizeHash: "tch1", Total: 5000}, true},
+		{"mêmes fichiers aux mêmes noms", Sig{Name: "Autre", ContentHash: "ch1", SizeHash: "tch1", Total: 5000}, true},
+		{"mêmes tailles, gros fichier renommé", Sig{Name: "Renommé", ContentHash: "autre", SizeHash: "tch1", Total: 5 << 30}, true},
+	}
+	for _, tc := range cases {
+		if got := e.ownMatchLocked(&tc.sig) != nil; got != tc.want {
+			t.Fatalf("%s : %v, attendu %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestOwnDueOnlyForPendingOrExpired(t *testing.T) {
+	isolatedConfig(t)
+	e := New(offline())
+	now := time.Now()
+	e.TrackPublished(ownEvent("fiche-1", strings.Repeat("a", 40), "ch1", true))
+	if e.ownDue(now.Add(time.Hour)) {
+		t.Fatal("une publication active n'attend rien de V3X")
+	}
+	if !e.ownDue(now.Add(ownMaxAge + time.Hour)) {
+		t.Fatal("une publication active trop ancienne doit être clôturée")
+	}
+	e.TrackPublished(ownEvent("fiche-2", strings.Repeat("b", 40), "ch2", false))
+	if e.ownDue(now) || !e.ownDue(now.Add(ownEvery+time.Minute)) {
+		t.Fatal("une publication en attente est interrogée toutes les ownEvery")
 	}
 }

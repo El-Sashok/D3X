@@ -56,17 +56,28 @@ func refusedRow(t *testing.T, local, onV3X []byte, video int64, disk map[string]
 // pour les tailles de vidéo sizes, et l'analyse faite.
 func sameVideoEnv(t *testing.T, locals [][]byte, onV3X []byte, sizes []int64, disk map[string]int64) (*Engine, *fakeQbit) {
 	t.Helper()
+	return sameVideoEnvIn(t, locals, nil, onV3X, sizes, disk)
+}
+
+// sameVideoEnvIn : comme sameVideoEnv, chaque copie rangée dans le dossier de
+// même rang de dirs (« /data/autre » par défaut).
+func sameVideoEnvIn(t *testing.T, locals [][]byte, dirs []string, onV3X []byte, sizes []int64, disk map[string]int64) (*Engine, *fakeQbit) {
+	t.Helper()
 	isolatedConfig(t)
 	const id = "66666666-6666-4666-8666-666666666666"
 	fq := &fakeQbit{list: map[string]*fakeTorrent{}, complete: map[string]float64{}, disk: disk}
-	for _, raw := range locals {
+	for i, raw := range locals {
 		if raw == nil {
 			continue
+		}
+		dir := "/data/autre"
+		if i < len(dirs) {
+			dir = dirs[i]
 		}
 		p, _ := torrent.Parse(raw)
 		h := strings.ToLower(p.InfoHash)
 		fq.list[h] = &fakeTorrent{Torrent: qbit.Torrent{
-			Hash: h, Name: p.Name, SavePath: "/data/autre", ContentPath: "/data/autre/" + p.Name, Progress: 1, State: "stalledUP",
+			Hash: h, Name: p.Name, SavePath: dir, ContentPath: dir + "/" + p.Name, Progress: 1, State: "stalledUP",
 			Size: p.Total, TotalSize: p.Total, MagnetURI: "magnet:?xt=urn:btih:" + h + "&tr=https%3A%2F%2Fautre.invalid%2Fannounce",
 		}, raw: raw}
 	}
@@ -154,7 +165,7 @@ func TestSameVideoOccupiedRetryable(t *testing.T) {
 }
 
 func TestFinalRefusalIsTyped(t *testing.T) {
-	if !IsFinal(&FinalError{Reason: "x"}) || IsFinal(errors.New("x")) || IsFinal(&LinkError{Reason: "x"}) {
-		t.Fatal("IsFinal")
+	if !isFinal(&finalError{Reason: "x"}) || isFinal(errors.New("x")) || isFinal(&LinkError{Reason: "x"}) {
+		t.Fatal("isFinal")
 	}
 }

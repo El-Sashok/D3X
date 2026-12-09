@@ -193,10 +193,10 @@ func renameSafe(pairs []client.Rename, local []torrent.File, save, self string, 
 		// Casse seule : sur un disque qui distingue la casse, ce serait un
 		// autre fichier ; on ne devine pas.
 		if strings.EqualFold(p.From, p.To) {
-			return &FinalError{"« " + p.From + " » et « " + p.To + " » ne diffèrent que par les majuscules"}
+			return &finalError{"« " + p.From + " » et « " + p.To + " » ne diffèrent que par les majuscules"}
 		}
 		if localSet[strings.ToLower(p.From)] {
-			return &FinalError{"noms croisés : « " + p.From + " » est déjà le nom d'un autre fichier de ta copie"}
+			return &finalError{"noms croisés : « " + p.From + " » est déjà le nom d'un autre fichier de ta copie"}
 		}
 		root := p.From
 		if i := strings.IndexByte(root, '/'); i >= 0 {

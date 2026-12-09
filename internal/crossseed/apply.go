@@ -26,17 +26,22 @@ var watchEvery = 3 * time.Second
 
 // Apply met en file les lignes choisies (seulement celles « à ajouter »).
 func (e *Engine) Apply(keys []string) (int, error) {
-	return e.apply(keys, false)
+	return e.apply(keys, nil)
 }
 
 // ApplyComplete met en file, en mode « Compléter depuis V3X », les lignes
 // « Pose impossible » qui l'offrent (de quoi vérifier, un seeder sur la fiche).
-// Les autres sont laissées de côté.
-func (e *Engine) ApplyComplete(keys []string) (int, error) {
-	return e.apply(keys, true)
+// announced : les octets que la page a annoncés pour chaque ligne ; la ligne
+// n'est mise en file que si elle ne télécharge pas plus, et aucune copie n'en
+// télécharge davantage. Les autres lignes sont laissées de côté.
+func (e *Engine) ApplyComplete(keys []string, announced map[string]int64) (int, error) {
+	if announced == nil {
+		announced = map[string]int64{}
+	}
+	return e.apply(keys, announced)
 }
 
-func (e *Engine) apply(keys []string, complete bool) (int, error) {
+func (e *Engine) apply(keys []string, announced map[string]int64) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.scan.Phase == "list" || e.scan.Phase == "read" || e.scan.Phase == "match" {
@@ -55,14 +60,16 @@ func (e *Engine) apply(keys []string, complete bool) (int, error) {
 		// « Noms différents » : seulement si le client sait renommer.
 		// « Même vidéo » : si la ligne est ajoutable.
 		st := e.statusOf(r)
-		if complete {
-			if st != StSameVideoNo || r.Complete <= 0 || r.Match.Seeders <= 0 {
+		var limit int64
+		if announced != nil {
+			limit = announced[k]
+			if st != StSameVideoNo || r.Complete <= 0 || r.Complete > limit || r.Match.Seeders <= 0 {
 				continue
 			}
 		} else if st != StAdd && !((st == StRenamed || st == StSameVideo) && r.CanAdd) {
 			continue
 		}
-		r.Status, r.Refused, r.completing = StQueued, false, complete
+		r.Status, r.Refused, r.completeMax = StQueued, false, limit
 		e.queue = append(e.queue, k)
 		queued[k] = true
 		n++
@@ -111,6 +118,7 @@ func (e *Engine) runQueue(ctx context.Context) {
 		}
 		e.current = r.Name
 		row := *r
+		row.Alts = e.usableAltsLocked(r.Alts)
 		e.mu.Unlock()
 
 		status, detail := e.addOne(ctx, &row)
@@ -119,10 +127,11 @@ func (e *Engine) runQueue(ctx context.Context) {
 		if cur := e.rows[k]; cur != nil {
 			cur.Status, cur.Detail = status, detail
 			cur.Refused = status == StSameVideo
-			cur.Complete, cur.completing = row.Complete, false
+			cur.Complete, cur.completeMax = row.Complete, 0
 			if status == StSameVideoNo {
 				cur.CanAdd = false
 			}
+			e.rememberRefusalLocked(cur)
 		}
 		e.batchOK++
 		e.touch()
@@ -134,6 +143,28 @@ func (e *Engine) runQueue(ctx context.Context) {
 		case <-time.After(downloadGap):
 		}
 	}
+}
+
+// SetIgnored retient les lignes que la page a ignorées : l'ajout d'une ligne ne
+// se rabat pas sur une copie qu'elles désignent.
+func (e *Engine) SetIgnored(keys []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.ignored = make(map[string]bool, len(keys))
+	for _, k := range keys {
+		e.ignored[k] = true
+	}
+}
+
+// usableAltsLocked : les copies de secours que la page n'a pas ignorées.
+func (e *Engine) usableAltsLocked(alts []RowCopy) []RowCopy {
+	var out []RowCopy
+	for _, c := range alts {
+		if !e.ignored[c.hash+"@"+c.Client] {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // addOne : télécharge le .torrent V3X, le revérifie, l'ajoute à l'arrêt et
@@ -149,32 +180,15 @@ func (e *Engine) addOne(ctx context.Context, r *Row) (string, string) {
 	if tg == nil {
 		return again, env.Unreachable(r.Client).Error()
 	}
-	if r.Match != nil && r.Match.Kind == "renamed" {
-		st, detail := e.addRenamed(ctx, env, *tg, r)
-		for _, c := range r.Alts {
-			if st != StRenamed {
-				break
-			}
-			ctg := env.Get(c.Client)
-			if ctg == nil {
-				continue
-			}
-			cr := r.withCopy(c)
-			if c.match != nil && (c.match.Kind == "same_video" || c.match.Kind == "same_file") {
-				cr.Alts, cr.Match = nil, c.match
-				if s2, d2 := e.addSameVideo(ctx, env, *ctg, &cr); s2 != StSameVideo && s2 != StSameVideoNo {
-					st, detail = s2, d2
-				}
-				continue
-			}
-			st, detail = e.addRenamed(ctx, env, *ctg, &cr)
-		}
-		return st, detail
-	}
-	if r.Match != nil && (r.Match.Kind == "same_video" || r.Match.Kind == "same_file") {
+	var st, detail string
+	switch {
+	case r.Match != nil && r.Match.Kind == "renamed":
+		st, detail = e.addRenamed(ctx, env, *tg, r)
+	case r.Match != nil && (r.Match.Kind == "same_video" || r.Match.Kind == "same_file"):
 		return e.addSameVideo(ctx, env, *tg, r)
+	default:
+		st, detail = e.addExact(ctx, env, *tg, r)
 	}
-	st, detail := e.addExact(ctx, env, *tg, r)
 	for _, c := range r.Alts {
 		if st != StAdd && st != StRenamed && st != StMissing {
 			break
@@ -195,7 +209,7 @@ func (e *Engine) addOne(ctx context.Context, r *Row) (string, string) {
 	return st, detail
 }
 
-// addAlt : l'ajout d'une copie de secours d'une ligne « identique », avec la
+// addAlt : l'ajout d'une copie de secours, avec la
 // stratégie de son propre rapprochement. Un refus réglable rend "" : la
 // copie suivante peut être essayée.
 func (e *Engine) addAlt(ctx context.Context, env *Env, tg Target, r *Row) (string, string) {
@@ -264,7 +278,7 @@ func (e *Engine) addExact(ctx context.Context, env *Env, tg Target, r *Row) (str
 // againStatus : le statut d'une ligne ajoutable à qui rien n'est arrivé (file
 // arrêtée, client injoignable) : elle retourne dans son onglet.
 func againStatus(r *Row) string {
-	if r.completing {
+	if r.completeMax > 0 {
 		return StSameVideoNo
 	}
 	if r.Match != nil {
@@ -465,7 +479,7 @@ func (e *Engine) step(ctx context.Context, q client.Client, h string, byHash map
 			return
 		}
 		stable := time.Since(w.EndAt) >= endStable
-		minP := w.MinProgress
+		minP, dlBytes := w.MinProgress, w.Download
 		// Rien de vérifié : arrêté à 0 % pile, ou là où la vérification l'avait
 		// trouvé, sans que la progression ait bougé. « En vérification »
 		// couvre aussi la file d'attente (checkingDL) : un torrent qui en sort
@@ -486,7 +500,7 @@ func (e *Engine) step(ctx context.Context, q client.Client, h string, byHash map
 				set(StChecking, "vérifié à "+pct(t.Progress)+", démarrage refusé : "+err.Error())
 				return
 			}
-			set(StSeeding, "vérifié à "+pct(t.Progress)+" : les petits fichiers manquants se téléchargent, puis il seede")
+			set(StSeeding, "vérifié à "+pct(t.Progress)+" : "+missingDownload(dlBytes)+", puis il seede")
 			journal.Add(journal.Event{Kind: "crossseed", Name: w.Name, InfoHash: h, ID: w.ID, Detail: w.Detail})
 			e.forget(h)
 			return
@@ -542,6 +556,14 @@ func (e *Engine) step(ctx context.Context, q client.Client, h string, byHash map
 		set(StFailed, "ton client n'a pas lancé la vérification : relance-la avec « Revérifier »")
 		journal.Add(journal.Event{Kind: "crossseed_failed", Name: w.Name, InfoHash: h, ID: w.ID, Detail: w.Detail})
 	}
+}
+
+// missingDownload : ce que le client télécharge une fois la vérification faite.
+func missingDownload(dl int64) string {
+	if dl > 0 {
+		return "le client télécharge les " + humanSize(dl) + " manquants"
+	}
+	return "les petits fichiers manquants se téléchargent"
 }
 
 // missingDetail : ta copie n'est plus là où le client la voit.
@@ -635,6 +657,13 @@ func (e *Engine) forget(h string) {
 	}
 	e.final[h] = WatchState{Status: w.Status, Progress: w.Progress, Detail: w.Detail}
 	delete(e.watches, h)
+	if w.Status == StSeeding {
+		for _, r := range e.rows {
+			if r.Idle && r.Status == StOnV3X && r.Match != nil && r.Match.Kind == "self" && strings.EqualFold(r.Match.InfoHash, h) {
+				r.Idle, r.Detail = false, ""
+			}
+		}
+	}
 	if p := e.own[h]; p != nil && p.Active && w.Status == StSeeding {
 		e.closeOwnLocked(p, true, "")
 	}
@@ -668,12 +697,13 @@ type WatchState struct {
 // release).
 // allowMissing : cet ajout démarre aussi sous 100 %, dès que sa vérification
 // atteint min (release de la médiathèque à compléter : le client télécharge
-// ensuite les petits fichiers manquants).
-func (e *Engine) allowMissing(hash string, min float64) {
+// ensuite les petits fichiers manquants). download : les octets qu'il télécharge
+// alors, 0 pour de petites annexes.
+func (e *Engine) allowMissing(hash string, min float64, download int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if w := e.watches[strings.ToLower(hash)]; w != nil {
-		w.MinProgress = min
+		w.MinProgress, w.Download = min, download
 		e.saveWatchesLocked()
 	}
 }

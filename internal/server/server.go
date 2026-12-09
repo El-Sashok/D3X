@@ -730,20 +730,29 @@ func (s *Server) rowDiag(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Keys     []string `json:"keys"`
-		Complete bool     `json:"complete"`
+		Keys     []string         `json:"keys"`
+		Complete bool             `json:"complete"`
+		Bytes    map[string]int64 `json:"bytes"`
+		Ignored  []string         `json:"ignored"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in); err != nil || len(in.Keys) == 0 {
 		fail(w, http.StatusBadRequest, errors.New("aucune release choisie"))
 		return
 	}
-	apply := s.engine.Apply
+	s.engine.SetIgnored(in.Ignored)
+	var n int
+	var err error
 	if in.Complete {
-		apply = s.engine.ApplyComplete
+		n, err = s.engine.ApplyComplete(in.Keys, in.Bytes)
+	} else {
+		n, err = s.engine.Apply(in.Keys)
 	}
-	n, err := apply(in.Keys)
 	if err != nil {
 		fail(w, http.StatusConflict, err)
+		return
+	}
+	if in.Complete && n == 0 {
+		fail(w, http.StatusConflict, errors.New("« Compléter depuis V3X » n'est plus possible pour cette ligne (ce qu'il télécharge a changé, plus de seeder sur V3X, ou ligne déjà en file) : relance l'analyse"))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"queued": n})
