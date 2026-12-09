@@ -3,11 +3,15 @@ package publish
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +24,7 @@ import (
 	"github.com/V3x0rV3x/D3X/internal/qbit"
 	"github.com/V3x0rV3x/D3X/internal/source"
 	"github.com/V3x0rV3x/D3X/internal/torrent"
+	"github.com/V3x0rV3x/D3X/internal/v3x"
 )
 
 // clientTorrent : le .torrent que le client aurait gardé pour ce plan, avec
@@ -132,6 +137,13 @@ type reuseSetup struct {
 // .torrent rendu par build, et rend le job prêt.
 func reuseJob(t *testing.T, reuse bool, s reuseSetup, build func(t *testing.T, p *maketorrent.Plan) []byte) *Job {
 	t.Helper()
+	_, j := reuseManager(t, reuse, s, build)
+	return j
+}
+
+// reuseManager : reuseJob, avec le gestionnaire qui porte le job.
+func reuseManager(t *testing.T, reuse bool, s reuseSetup, build func(t *testing.T, p *maketorrent.Plan) []byte) (*Manager, *Job) {
+	t.Helper()
 	parent, dir := release(t)
 	if s.nfo {
 		withNfo(t, dir)
@@ -158,7 +170,7 @@ func reuseJob(t *testing.T, reuse bool, s reuseSetup, build func(t *testing.T, p
 	if j.State != StReady || j.Error != "" {
 		t.Fatalf("état %s, erreur %q", j.State, j.Error)
 	}
-	return j
+	return m, j
 }
 
 func TestReusable(t *testing.T) {
@@ -566,5 +578,142 @@ func TestReuseSameSizeSwapped(t *testing.T) {
 		if err != nil || n <= 0 {
 			t.Fatalf("%s : données fausses (n=%d, err=%v)", f.Path, n, err)
 		}
+	}
+}
+
+// renamedPlan : le plan de p sous un autre nom racine et un autre nom de fichier.
+func renamedPlan(p *maketorrent.Plan) *maketorrent.Plan {
+	q := *p
+	q.Name = "Autre.Nom.2024.1080p-D3X"
+	q.Files = []maketorrent.Entry{{Rel: "Autre.Nom.2024.1080p-D3X.mkv", Abs: p.Files[0].Abs, Size: p.Files[0].Size, ModTime: p.Files[0].ModTime}}
+	return &q
+}
+
+// renamedManager : un gestionnaire dont le client garde le .torrent de la
+// release sous d'autres noms ; site est le faux V3X.
+func renamedManager(t *testing.T, dir, parent string, site *fakeSite) (*Manager, *fakeClient, *torrent.Torrent) {
+	t.Helper()
+	p := scan(t, dir)
+	raw := clientTorrent(t, renamedPlan(p))
+	tt, err := torrent.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tt.ContentHash == p.ContentHash {
+		t.Fatal("le .torrent renommé doit avoir une autre signature que le plan")
+	}
+	fc := fakeOf(t, p, raw, nil)
+	target := crossseed.Target{ID: "c1", Name: "qBittorrent", Client: clientFor(t, fc), PathMap: []pathmap.Rule{{From: parent, To: parent}}}
+	clients := envWith(site, func(c *config.Config) { c.ReuseClientTorrent = true }, target)
+	return New(clients, crossseed.New(clients), "test"), fc, tt
+}
+
+func startReused(t *testing.T, m *Manager, dir string) *Job {
+	t.Helper()
+	j, err := m.Start(source.Local{}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait(t, func() bool { g, _ := m.Get(j.ID); return g.State == StReady || g.State == StError })
+	g, _ := m.Get(j.ID)
+	if g.State != StReady || !g.Reused {
+		t.Fatalf("état %s, erreur %q, reused %v", g.State, g.Error, g.Reused)
+	}
+	return g
+}
+
+func TestReuseDuplicateBySignature(t *testing.T) {
+	parent, dir := release(t)
+	var want string
+	site := &fakeSite{}
+	site.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Items []v3x.MatchItem `json:"items"`
+		}
+		if json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Items) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var match any
+		if in.Items[0].ContentHash == want {
+			match = v3x.Match{Kind: "exact", ID: "bbbbbbbb-0000-4000-8000-000000000002", Name: "Autre.Nom.2024.1080p-D3X"}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{"key": "0", "match": match}}})
+	}))
+	t.Cleanup(site.srv.Close)
+	m, _, tt := renamedManager(t, dir, parent, site)
+	want = tt.ContentHash
+	j := startReused(t, m, dir)
+	if j.Duplicate == nil || j.Duplicate.Kind != "exact" || j.Gone != nil || j.DupError != "" {
+		t.Fatalf("doublon attendu par la signature du .torrent repris : %+v, gone %+v, erreur %q", j.Duplicate, j.Gone, j.DupError)
+	}
+}
+
+func TestReuseCachedRenamed(t *testing.T) {
+	parent, dir := release(t)
+	m, fc, _ := renamedManager(t, dir, parent, newFakeSite(t))
+	startReused(t, m, dir)
+	fc.mu.Lock()
+	first := fc.exports
+	fc.mu.Unlock()
+	if first == 0 {
+		t.Fatal("le premier job doit exporter le .torrent du client")
+	}
+	startReused(t, m, dir)
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if fc.exports != first {
+		t.Fatalf("le second job doit venir du cache : %d exports au lieu de %d", fc.exports, first)
+	}
+}
+
+func TestReuseFicheSize(t *testing.T) {
+	m, j := reuseManager(t, true, reuseSetup{nfo: true}, func(t *testing.T, p *maketorrent.Plan) []byte {
+		q := *p
+		q.Files = nil
+		q.Total = 0
+		for _, f := range p.Files {
+			if filepath.Ext(f.Abs) != ".nfo" {
+				q.Files = append(q.Files, f)
+				q.Total += f.Size
+			}
+		}
+		return clientTorrent(t, &q)
+	})
+	g, _ := m.Get(j.ID)
+	tt, err := torrent.Parse(g.raw)
+	if err != nil || !g.Reused || len(tt.Files) != 1 {
+		t.Fatalf("reprise attendue d'un .torrent sans le .nfo : %v, reused %v", err, g.Reused)
+	}
+	d, ok := m.Download(j.ID)
+	if !ok || d.TotalSize != tt.Total || d.FileCount != len(tt.Files) {
+		t.Fatalf("fiche : %d octets, %d fichiers, attendu %d et %d", d.TotalSize, d.FileCount, tt.Total, len(tt.Files))
+	}
+	if total, files := g.TorrentSize(); total != tt.Total || files != len(tt.Files) {
+		t.Fatalf("taille du .torrent envoyé : %d octets, %d fichiers", total, files)
+	}
+}
+
+func TestReuseNonUTF8Refused(t *testing.T) {
+	cases := map[string]string{
+		"non UTF-8": "Fictive.\xe9.S01E01.mkv",
+		"tronqué":   strings.Repeat(strings.Repeat("N", 200)+"/", 6) + "Ep.mkv",
+	}
+	for name, file := range cases {
+		t.Run(name, func(t *testing.T) {
+			parent := isolate(t)
+			data := randBytes(1, 1<<20)
+			cd := mkRelease(t, parent, "Fictive.Show.S01.1080p-D3X", map[string][]byte{file: data})
+			ld := mkRelease(t, parent+"/local", "Fictive.Show.S01.1080p-D3X", map[string][]byte{"Fictive.Show.S01E01.mkv": data})
+			var out bytes.Buffer
+			log.SetOutput(&out)
+			defer log.SetOutput(os.Stderr)
+			if _, _, ok := reuseRun(t, cd, ld); ok {
+				t.Fatal("nom du .torrent du client altéré par la lecture : pas de reprise")
+			}
+			if !strings.Contains(out.String(), "UTF-8") {
+				t.Fatalf("le journal doit dire pourquoi : %q", out.String())
+			}
+		})
 	}
 }

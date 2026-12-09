@@ -39,6 +39,9 @@ type Torrent struct {
 	RawInfo     []byte
 	FileCount   int    // fichiers du .torrent, bourrage compris
 	Pieces      []byte // empreintes SHA-1 des morceaux, 20 octets chacune
+	// Lossy : un nom ou un chemin n'est pas de l'UTF-8 valide ou a été tronqué à la
+	// lecture (comme le fait le site) : le réécrire ne rend pas les octets d'origine.
+	Lossy bool
 }
 
 var padDir = regexp.MustCompile(`(^|/)\.pad/`)
@@ -68,7 +71,17 @@ func Parse(data []byte) (*Torrent, error) {
 	if !ok {
 		return nil, ErrInvalid
 	}
-	name := truncUTF16(nodeString(nameB), 255)
+	lossy := false
+	text := func(b []byte) string {
+		lossy = lossy || !utf8.Valid(b)
+		return nodeString(b)
+	}
+	cut := func(s string, n int) string {
+		out := truncUTF16(s, n)
+		lossy = lossy || out != s
+		return out
+	}
+	name := cut(text(nameB), 255)
 	pl, _ := info["piece length"].(int64)
 
 	t := &Torrent{Name: name, PieceLength: pl, RawInfo: d.RawInfo}
@@ -101,9 +114,9 @@ func Parse(data []byte) (*Torrent, error) {
 			segs := make([]string, 0, len(parts))
 			for _, p := range parts {
 				b, _ := p.([]byte)
-				segs = append(segs, nodeString(b))
+				segs = append(segs, text(b))
 			}
-			path := truncUTF16(strings.Join(segs, "/"), 1024)
+			path := cut(strings.Join(segs, "/"), 1024)
 			offset := t.Total
 			t.Total += size
 			attr := ""
@@ -119,6 +132,7 @@ func Parse(data []byte) (*Torrent, error) {
 	if t.Total <= 0 {
 		return nil, ErrInvalid
 	}
+	t.Lossy = lossy
 	t.ContentHash = ContentSignature(t.Files, t.Total)
 	t.SizeHash = SizeSignature(t.Files, t.Total)
 	return t, nil

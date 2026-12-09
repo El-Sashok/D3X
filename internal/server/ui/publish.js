@@ -1142,7 +1142,7 @@ async function loadVersions(force) {
     return;
   }
   const leaf = currentCategory();
-  const q = new URLSearchParams({ name: $("#f-name").value.trim() || releaseNameOf(j), size: String(j.total || 0) });
+  const q = new URLSearchParams({ name: $("#f-name").value.trim() || releaseNameOf(j), size: String(j.torrentTotal || j.total || 0) });
   // Une saga n'a pas de versions par identifiant sur V3X : recherche par titre.
   if (pub.tmdb && pub.tmdb.type !== "collection" && !isGame() && !isBook() && !isAlbum()) q.set("tmdb", pub.tmdb.type + "/" + pub.tmdb.id);
   if (leaf) q.set("category", leaf.slug);
@@ -1219,7 +1219,7 @@ function renderVersions(r, j) {
   const close = list.filter((v) => v.close && !v.redo).length;
   $("#versions-hint").textContent =
     (list.length > 8 ? "Et " + (list.length - 8) + " autre(s). " : "") +
-    (close ? "Une version de presque la même taille que la tienne (" + fmtSize(j.total) + ") est déjà là : la publier n'apporte peut-être pas grand-chose. " : "") +
+    (close ? "Une version de presque la même taille que la tienne (" + fmtSize(j.torrentTotal || j.total) + ") est déjà là : la publier n'apporte peut-être pas grand-chose. " : "") +
     "Deux fichiers différents ont le droit d'exister : c'est toi qui décides.";
 }
 
@@ -1540,7 +1540,7 @@ function askPublish() {
       : isGame()
         ? ["Jeu", pub.game ? pub.game.name + (pub.game.year ? " (" + pub.game.year + ")" : "") : "aucun jeu choisi"]
         : ["Œuvre", pub.tmdb ? pub.tmdb.title + (pub.tmdb.year ? " (" + pub.tmdb.year + ")" : "") : "aucune"],
-    ["Taille", fmtSize(pub.job.total)],
+    ["Taille", fmtSize(pub.job.torrentTotal || pub.job.total)],
     ["Visibilité", f.anonymous === "true" ? "anonyme" : "sous ton pseudo"],
     ["Seed", "ajoutée à " + (multiClients() ? "« " + pub.job.clientName + " »" : "ton client") + (pub.job.links ? " par liens dans « " + pub.job.linksDir + " » (original dans « " + pub.job.clientDir + " »)" : " dans « " + pub.job.clientDir + " »")],
   ];

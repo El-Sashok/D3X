@@ -75,8 +75,12 @@ func sideTotal(p *maketorrent.Plan) int64 {
 // reusable apparie les fichiers du .torrent t à ceux du plan p, sans exiger les
 // mêmes noms : files est la liste des fichiers locaux dans l'ordre de t, et
 // extra les fichiers du plan laissés hors du .torrent (des annexes). Sans
-// bourrage, avec des morceaux de taille raisonnable. Sinon, why dit l'écart.
+// bourrage, aux noms lus tels quels, avec des morceaux de taille raisonnable.
+// Sinon, why dit l'écart.
 func reusable(p *maketorrent.Plan, t *torrent.Torrent) (files []maketorrent.Entry, extra []maketorrent.Entry, why string) {
+	if t.Lossy {
+		return nil, nil, "nom ou chemin qui n'est pas de l'UTF-8 valide ou trop long : il ne se réécrirait pas à l'identique"
+	}
 	if t.FileCount != len(t.Files) {
 		return nil, nil, "fichiers de bourrage"
 	}
@@ -191,6 +195,21 @@ func sameData(ctx context.Context, src source.Source, t *torrent.Torrent, files 
 		progress(done, total)
 	}
 	return true
+}
+
+// cachedReuse rend le .torrent repris gardé pour ce dossier, s'il s'apparie
+// toujours à ses fichiers : ses noms ne sont pas ceux du plan.
+func cachedReuse(p *maketorrent.Plan) ([]byte, bool) {
+	raw, ok := p.ReuseGet()
+	if !ok {
+		return nil, false
+	}
+	t, err := torrent.Parse(raw)
+	if err != nil {
+		return nil, false
+	}
+	_, _, why := reusable(p, t)
+	return raw, why == ""
 }
 
 // reuseFromClients cherche, dans tous les clients réglés, un torrent des mêmes

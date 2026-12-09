@@ -284,10 +284,10 @@ func (e *Engine) linkerFor(cfg *config.Config, t Target) Linker {
 	return e.linker
 }
 
-// publishLinker : le créateur de liens pour une publication, si le membre a
+// PublishLinker : le créateur de liens pour une publication, si le membre a
 // coché « Mes publications aussi » en plus des liens, et si ce client a un
 // dossier de liens.
-func (e *Engine) publishLinker(cfg *config.Config, t Target) Linker {
+func (e *Engine) PublishLinker(cfg *config.Config, t Target) Linker {
 	if cfg == nil || !cfg.Links.Publish {
 		return nil
 	}

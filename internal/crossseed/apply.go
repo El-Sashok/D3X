@@ -719,7 +719,7 @@ func (e *Engine) AddLinked(ctx context.Context, tg Target, cfg *config.Config, k
 	}
 	// Le serveur installe toujours un créateur de liens : sans lui, c'est
 	// forcément le réglage éteint ou l'absence de dossier de liens.
-	link := e.publishLinker(cfg, tg)
+	link := e.PublishLinker(cfg, tg)
 	if link == nil {
 		return "", &LinkError{Reason: reason}
 	}

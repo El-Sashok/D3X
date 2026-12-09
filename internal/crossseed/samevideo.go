@@ -259,7 +259,7 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 	if err != nil {
 		return StSameVideo, err.Error()
 	}
-	hash, detail, err := e.PlaceOnCopy(ctx, tg, cfg, r.Key, m.ID, raw, t, save, r.contentPath, local, pairs, missing, all)
+	hash, detail, err := e.PlaceOnCopy(ctx, tg, cfg, e.linkerFor(cfg, tg), r.Key, m.ID, raw, t, save, r.contentPath, local, pairs, missing, all)
 	if err != nil {
 		var le *LinkError
 		switch {
@@ -283,12 +283,12 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 // PlaceOnCopy pose le .torrent t sur une copie locale aux noms éventuellement
 // différents : save est le dossier (vu par le client) qui la contient, local
 // ses fichiers (chemins relatifs à save), self son emplacement dans le client
-// s'il y est, sinon "". Mêmes stratégies, dans l'ordre, que « Même vidéo ».
-// Rend le hash ajouté et le détail ; un refus avant tout ajout rend hash == ""
-// et une erreur (un *LinkError pour une raison de liens).
-func (e *Engine) PlaceOnCopy(ctx context.Context, tg Target, cfg *config.Config, key, id string, raw []byte, t *torrent.Torrent, save, self string, local []torrent.File, pairs []client.Rename, missing []torrent.File, all []client.Torrent) (hash, detail string, err error) {
+// s'il y est, sinon "". link crée les liens du dernier recours (nil : aucun).
+// Mêmes stratégies, dans l'ordre, que « Même vidéo ». Rend le hash ajouté et le
+// détail ; un refus avant tout ajout rend hash == "" et une erreur (un
+// *LinkError pour une raison de liens).
+func (e *Engine) PlaceOnCopy(ctx context.Context, tg Target, cfg *config.Config, link Linker, key, id string, raw []byte, t *torrent.Torrent, save, self string, local []torrent.File, pairs []client.Rename, missing []torrent.File, all []client.Torrent) (hash, detail string, err error) {
 	q := tg.Client
-	link := e.linkerFor(cfg, tg)
 	missRen := mapMissing(pairs, missing)
 
 	// 1. Même rangement : la release V3X tombe telle quelle sur ta copie, au
@@ -367,6 +367,13 @@ func (e *Engine) PlaceOnCopy(ctx context.Context, tg Target, cfg *config.Config,
 		return "", "", errors.New(renErr.Error() + " : ajout à faire à la main")
 	}
 	return "", "", errors.New(q.Kind() + " ne sait pas renommer les fichiers d'un torrent : ajout impossible (ou active les liens dans les réglages)")
+}
+
+// PlaceLinked : la dernière stratégie de PlaceOnCopy seule, par liens dans le
+// dossier de liens de tg (link ne doit pas être nil), pour qui préfère les liens
+// aux renommages dans le client.
+func (e *Engine) PlaceLinked(ctx context.Context, tg Target, cfg *config.Config, link Linker, key, id string, raw []byte, t *torrent.Torrent, save string, pairs []client.Rename, all []client.Torrent) (hash, detail string, err error) {
+	return e.sameVideoLinked(ctx, tg, cfg, key, id, link, raw, t, save, pairs, all)
 }
 
 // sameVideoLinked : comme addLinked, pour les seuls fichiers appariés ; les

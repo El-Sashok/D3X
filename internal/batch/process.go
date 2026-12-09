@@ -62,6 +62,28 @@ func (e *Engine) waitJob(l *lot, id string, done func(*publish.Job) bool, hard b
 	}
 }
 
+const goneNoRepublish = " : jamais republiée par un lot, « Revoir » si la raison ne s'applique plus"
+
+// settleDup relit le doublon du job prêt : le .torrent repris d'un client n'a
+// pas les empreintes du dossier, et publish refait la recherche avec les siennes
+// (Duplicate, Gone, DupError). Faux : la release est rangée, le job annulé.
+func (e *Engine) settleDup(l *lot, en *Entry, j *publish.Job, cancel func()) bool {
+	switch {
+	case j.DupError != "":
+		cancel()
+		e.decide(l.src, en, "error", dupCheckFailed(j.DupError), "")
+	case j.Duplicate != nil:
+		cancel()
+		e.decide(l.src, en, "duplicate", dupText(j.Duplicate), j.Duplicate.ID)
+	case j.Gone != nil:
+		cancel()
+		e.decide(l.src, en, "review", goneText(j.Gone)+goneNoRepublish, "")
+	default:
+		return true
+	}
+	return false
+}
+
 // waitReady attend la fin du hachage. Faux : le lot s'est arrêté (job
 // annulé, release laissée dans son état) ou le .torrent a échoué (erreur).
 func (e *Engine) waitReady(l *lot, en *Entry, j *publish.Job, cancel func()) (*publish.Job, bool) {
@@ -190,7 +212,7 @@ func (e *Engine) process(l *lot, en *Entry) {
 	}
 	if j.Gone != nil {
 		cancel()
-		e.decide(src, en, "review", goneText(j.Gone)+" : jamais republiée par un lot, « Revoir » si la raison ne s'applique plus", "")
+		e.decide(src, en, "review", goneText(j.Gone)+goneNoRepublish, "")
 		return
 	}
 
@@ -358,7 +380,19 @@ func (e *Engine) process(l *lot, en *Entry) {
 	}
 	// Vérification ratée : erreur, et non une release simulée ou publiée sans
 	// savoir si un REPACK l'a remplacée.
-	redo, err := e.deps.Redo(ctx, name, j.Total, tmdbRef, catSlug)
+	// La taille cherchée est celle du .torrent qui partira, repris d'un client
+	// ou haché : on l'attend, sauf pour une simulation (rien n'est haché) ou une
+	// release qui va à vérifier de toute façon.
+	size := j.Total
+	if len(reasons) == 0 && !o.Sim {
+		jr, ok := e.waitReady(l, en, j, cancel)
+		if !ok || !e.settleDup(l, en, jr, cancel) {
+			return
+		}
+		j = jr
+		size, _ = j.TorrentSize()
+	}
+	redo, err := e.deps.Redo(ctx, name, size, tmdbRef, catSlug)
 	if err != nil {
 		cancel()
 		e.decide(src, en, "error", "recherche des REPACK sur V3X impossible : "+err.Error(), "")
@@ -403,10 +437,6 @@ func (e *Engine) process(l *lot, en *Entry) {
 		return
 	}
 
-	j, ok := e.waitReady(l, en, j, cancel)
-	if !ok {
-		return
-	}
 	ownNfo := ""
 	if o.KeepNfo {
 		ownNfo = e.localNfo(ctx, j)
@@ -539,7 +569,7 @@ func (e *Engine) processReady(l *lot, en *Entry) {
 		return
 	}
 	j, ok = e.waitReady(l, en, j, cancel)
-	if !ok {
+	if !ok || !e.settleDup(l, en, j, cancel) {
 		return
 	}
 	if e.publishWith(l, en, j, p.Fields, summary) {

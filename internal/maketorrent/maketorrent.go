@@ -435,8 +435,17 @@ func (p *Plan) cacheKey() string {
 
 // ReuseGet et ReusePut gardent le .torrent repris d'un client, sous une clé
 // sans taille de morceau (celle du client diffère souvent de celle du plan) et
-// marquée pour ne jamais croiser celle des .torrent hachés.
-func (p *Plan) ReuseGet() ([]byte, bool) { return cacheGet(p.reuseKey(), p) }
+// marquée pour ne jamais croiser celle des .torrent hachés. ReuseGet ne compare
+// pas l'entrée au plan : le .torrent repris a d'autres noms, à l'appelant de
+// le valider.
+func (p *Plan) ReuseGet() ([]byte, bool) {
+	key := p.reuseKey()
+	b, ok := cacheRead(key)
+	if ok {
+		cacheTouch(key)
+	}
+	return b, ok
+}
 
 func (p *Plan) ReusePut(raw []byte) { cachePut(p.reuseKey(), raw) }
 
@@ -458,22 +467,35 @@ func cacheDir() (string, error) {
 	return d, os.MkdirAll(d, 0o700)
 }
 
-// cacheGet relit une entrée et la vérifie (nom, taille, contenu) avant de la servir.
-func cacheGet(key string, p *Plan) ([]byte, bool) {
+// cacheRead relit une entrée sans la vérifier.
+func cacheRead(key string) ([]byte, bool) {
 	d, err := cacheDir()
 	if err != nil {
 		return nil, false
 	}
 	b, err := os.ReadFile(filepath.Join(d, key+".torrent"))
-	if err != nil {
+	return b, err == nil
+}
+
+// cacheTouch rajeunit une entrée servie.
+func cacheTouch(key string) {
+	if d, err := cacheDir(); err == nil {
+		now := time.Now()
+		_ = os.Chtimes(filepath.Join(d, key+".torrent"), now, now)
+	}
+}
+
+// cacheGet relit une entrée et la vérifie (nom, taille, contenu) avant de la servir.
+func cacheGet(key string, p *Plan) ([]byte, bool) {
+	b, ok := cacheRead(key)
+	if !ok {
 		return nil, false
 	}
 	t, err := torrent.Parse(b)
 	if err != nil || t.Name != p.Name || t.Total != p.Total || t.ContentHash != p.ContentHash {
 		return nil, false
 	}
-	now := time.Now()
-	_ = os.Chtimes(filepath.Join(d, key+".torrent"), now, now)
+	cacheTouch(key)
 	return b, true
 }
 

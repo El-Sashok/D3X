@@ -56,7 +56,7 @@ func seedFixture(t *testing.T, p *maketorrent.Plan, parent string) (*Manager, *J
 	tg := crossseed.Target{ID: "c1", Name: "qBittorrent", Client: q}
 	clients := envOf(newFakeSite(t), tg)
 	m := New(clients, crossseed.New(clients), "test")
-	return m, &Job{ID: "j1", plan: p, ClientDir: parent, Client: "c1"}, tg, fc
+	return m, &Job{ID: "j1", plan: p, ClientDir: parent, Client: "c1", Reused: true}, tg, fc
 }
 
 func TestSeedReusedRenamed(t *testing.T) {
@@ -111,4 +111,73 @@ func TestClientSeesReusedRenamed(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), tg.Name) {
 		t.Fatalf("le client ne voit rien : %v", err)
 	}
+}
+
+func TestSeedNotReusedKeepsPath(t *testing.T) {
+	parent, p, raw := renamedRelease(t, false)
+	m, j, tg, fc := seedFixture(t, p, parent)
+	j.Reused = false
+	if err := m.seed(context.Background(), j, tg, config.Defaults(), "pub:j1", "id1", raw); err != nil {
+		t.Fatal(err)
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if len(fc.list) != 1 || len(fc.renames) != 0 || fc.added["savepath"] != parent {
+		t.Fatalf("ajout %v, renommages %v (%d torrents)", fc.added, fc.renames, len(fc.list))
+	}
+	if j.SeedVia != "origin" || j.PlaceNote != "" {
+		t.Fatalf("via %q, note %q", j.SeedVia, j.PlaceNote)
+	}
+}
+
+func TestSeedOnCopyLinksChoice(t *testing.T) {
+	run := func(t *testing.T, wantLinks bool) (j *Job, fc *fakeClient, parent, liens string) {
+		var p *maketorrent.Plan
+		var raw []byte
+		parent, p, raw = renamedRelease(t, false)
+		liens = linksDir(t, parent)
+		fc = newFakeClient(t)
+		q, err := client.New(client.Options{URL: fc.srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tg := crossseed.Target{ID: "c1", Name: "qBittorrent", Client: q, LinksDir: liens}
+		clients := linksEnv(newFakeSite(t), tg)
+		eng := crossseed.New(clients)
+		eng.SetLinker(realLinker)
+		m := New(clients, eng, "test")
+		j = &Job{ID: "j1", plan: p, ClientDir: parent, Client: "c1", Links: wantLinks, LinksDir: liens, Reused: true}
+		cfg := config.Defaults()
+		cfg.Links = config.Links{On: true, Publish: true}
+		if err := m.seed(context.Background(), j, tg, cfg, "pub:j1", "id1", raw); err != nil {
+			t.Fatal(err)
+		}
+		return j, fc, parent, liens
+	}
+	t.Run("liens demandés", func(t *testing.T) {
+		j, fc, _, liens := run(t, true)
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		if j.SeedVia != "links" || fc.added["savepath"] != liens || len(fc.renames) != 0 {
+			t.Fatalf("via %q, ajout %v, renommages %v", j.SeedVia, fc.added, fc.renames)
+		}
+		lk, err := os.Stat(filepath.Join(liens, "Fictive.Doc.2019.S01.1080p-D3X", "Fictive.Doc.2019.S01E01.mkv"))
+		if err != nil {
+			t.Fatalf("lien attendu : %v", err)
+		}
+		if orig, _ := os.Stat(filepath.Join(filepath.Dir(liens), "Releases", "Fictive.Doc.S01.1080p-D3X", "Fictive.Doc.S01E01.mkv")); !os.SameFile(lk, orig) {
+			t.Fatal("le lien n'est pas la même donnée que l'original")
+		}
+	})
+	t.Run("liens non demandés", func(t *testing.T) {
+		j, fc, parent, liens := run(t, false)
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		if j.SeedVia != "copy" || fc.added["savepath"] != parent || len(fc.renames) != 1 {
+			t.Fatalf("via %q, ajout %v, renommages %v", j.SeedVia, fc.added, fc.renames)
+		}
+		if ents, _ := os.ReadDir(liens); len(ents) != 0 {
+			t.Fatalf("dossier de liens non vide : %v", ents)
+		}
+	})
 }
