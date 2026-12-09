@@ -41,6 +41,7 @@ type fakeDeps struct {
 	tmdb       func(q string) ([]Work, error)
 	tmdbCtx    func(ctx context.Context, q string) ([]Work, error) // à la place de tmdb, avec le contexte du lot
 	redo       func(name string) (string, error)
+	redoSizes  []int64 // les tailles demandées à Redo
 	requests   func(name string) (json.RawMessage, error)
 	mb         func(jobID string) (*musicbrainz.Result, error)
 	prepared   func(key string) (*Prepared, bool)
@@ -168,8 +169,11 @@ func (d *fakeDeps) TMDBSearch(ctx context.Context, q string) ([]Work, error) {
 	}
 	return res, err
 }
-func (d *fakeDeps) Redo(ctx context.Context, name string, _ int64, _, _ string) (string, error) {
+func (d *fakeDeps) Redo(ctx context.Context, name string, size int64, _, _ string) (string, error) {
 	d.sawCtx(ctx, "Redo")
+	d.mu.Lock()
+	d.redoSizes = append(d.redoSizes, size)
+	d.mu.Unlock()
 	if d.redo == nil {
 		return "", nil
 	}

@@ -399,7 +399,7 @@ type stateOut struct {
 	PubCategory        string      `json:"pubCategory"`
 	PubTag             string      `json:"pubTag"`
 	AutoTMM            bool        `json:"autoTMM"`            // gestion automatique de qBittorrent dans le dossier de la catégorie
-	ReuseClientTorrent bool        `json:"reuseClientTorrent"` // reprendre le .torrent du client quand il a exactement ces fichiers
+	ReuseClientTorrent bool        `json:"reuseClientTorrent"` // reprendre le .torrent du torrent du client qui seede ce dossier
 	Browser            string      `json:"browser"`            // commande « Ouvrir les liens avec » ("" = navigateur par défaut)
 	SkipTags           []string    `json:"skipTags"`           // étiquettes à ne jamais publier (Lot)
 	HashLimit          int         `json:"hashLimit"`          // Mo/s, 0 = sans limite

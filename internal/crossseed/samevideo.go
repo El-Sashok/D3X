@@ -280,14 +280,30 @@ func (e *Engine) addSameVideo(ctx context.Context, env *Env, tg Target, r *Row) 
 	return StChecking, detail
 }
 
-// PlaceOnCopy pose le .torrent t sur une copie locale aux noms éventuellement
-// différents : save est le dossier (vu par le client) qui la contient, local
-// ses fichiers (chemins relatifs à save), self son emplacement dans le client
-// s'il y est, sinon "". link crée les liens du dernier recours (nil : aucun).
-// Mêmes stratégies, dans l'ordre, que « Même vidéo ». Rend le hash ajouté et le
-// détail ; un refus avant tout ajout rend hash == "" et une erreur (un
-// *LinkError pour une raison de liens).
-func (e *Engine) PlaceOnCopy(ctx context.Context, tg Target, cfg *config.Config, link Linker, key, id string, raw []byte, t *torrent.Torrent, save, self string, local []torrent.File, pairs []client.Rename, missing []torrent.File, all []client.Torrent) (hash, detail string, err error) {
+// placeKind : la stratégie retenue par planPlace.
+type placeKind int
+
+const (
+	placeSame   placeKind = iota + 1 // même rangement : ajout tel quel
+	placeStrip                       // ajout sans le dossier racine du .torrent
+	placeRename                      // renommages dans le client
+	placeLinked                      // liens physiques
+)
+
+// copyPlan : la stratégie de PlaceOnCopy et ce qu'elle exige : dest et d pour
+// placeSame, wr pour placeStrip, ren pour les deux suivantes.
+type copyPlan struct {
+	kind placeKind
+	dest string
+	d    string
+	wr   string
+	ren  []client.Rename
+}
+
+// planPlace choisit, sans rien ajouter au client, la stratégie de PlaceOnCopy,
+// dans l'ordre de « Même vidéo », et refuse (avec la raison) quand aucune ne
+// convient.
+func (e *Engine) planPlace(ctx context.Context, tg Target, cfg *config.Config, link Linker, t *torrent.Torrent, save, self string, local []torrent.File, pairs []client.Rename, missing []torrent.File, all []client.Torrent) (copyPlan, error) {
 	q := tg.Client
 	missRen := mapMissing(pairs, missing)
 
@@ -314,15 +330,10 @@ func (e *Engine) PlaceOnCopy(ctx context.Context, tg Target, cfg *config.Config,
 		}
 		if len(targets) > 0 {
 			if err := freeFor(targets, inLocal, diskLookup(ctx, q, dest, tg.PathMap)); err != nil {
-				return "", "", err
+				return copyPlan{}, err
 			}
 		}
-		hash, err = e.AddAndVerify(ctx, tg, cfg, key, id, raw, dest)
-		where := "sur ta copie, rien ne bouge sur le disque"
-		if d != "" {
-			where = "dans le dossier « " + d + " » de ta copie, rien ne bouge sur le disque"
-		}
-		return hash, "posée " + where, err
+		return copyPlan{kind: placeSame, dest: dest, d: d}, nil
 	}
 
 	ren := append(append([]client.Rename{}, pairs...), missRen...)
@@ -335,11 +346,10 @@ func (e *Engine) PlaceOnCopy(ctx context.Context, tg Target, cfg *config.Config,
 	if wr := wrappedRoot(ren); wr != "" && canStripRoot(q) {
 		if len(missTo) > 0 {
 			if err := freeFor(missTo, local, diskLookup(ctx, q, save, tg.PathMap)); err != nil {
-				return "", "", err
+				return copyPlan{}, err
 			}
 		}
-		hash, _, err = e.addAndRename(ctx, tg, cfg, key, id, raw, save, ren, true)
-		return hash, "ajoutée sans le dossier « " + wr + " » du .torrent, rien ne bouge sur le disque", err
+		return copyPlan{kind: placeStrip, wr: wr, ren: ren}, nil
 	}
 	// 3. Renommages dans le client.
 	var renErr error
@@ -350,23 +360,68 @@ func (e *Engine) PlaceOnCopy(ctx context.Context, tg Target, cfg *config.Config,
 			renErr = freeFor(missTo, local, lookup)
 		}
 		if renErr == nil {
-			var n int
-			hash, n, err = e.addAndRename(ctx, tg, cfg, key, id, raw, save, ren, false)
-			return hash, fmt.Sprintf("%d nom%s ajusté%s dans le client, rien ne bouge sur le disque", n, plural(n), plural(n)), err
+			return copyPlan{kind: placeRename, ren: ren}, nil
 		}
 	}
 	// 4. Liens physiques dans le dossier de liens : ta copie n'est pas touchée,
 	//    les annexes sont téléchargées à côté des liens.
 	if link != nil {
 		if len(missing) > 0 && cfg.Links.Symbolic {
-			return "", "", &LinkError{Reason: "compléter n'est pas possible avec des liens symboliques : le client doit pouvoir écrire les morceaux qui touchent tes fichiers"}
+			return copyPlan{}, &LinkError{Reason: "compléter n'est pas possible avec des liens symboliques : le client doit pouvoir écrire les morceaux qui touchent tes fichiers"}
 		}
-		return e.sameVideoLinked(ctx, tg, cfg, key, id, link, raw, t, save, pairs, all)
+		if _, _, err := linkedPairs(tg, t, save, pairs, all); err != nil {
+			return copyPlan{}, err
+		}
+		return copyPlan{kind: placeLinked}, nil
 	}
 	if renErr != nil {
-		return "", "", errors.New(renErr.Error() + " : ajout à faire à la main")
+		return copyPlan{}, errors.New(renErr.Error() + " : ajout à faire à la main")
 	}
-	return "", "", errors.New(q.Kind() + " ne sait pas renommer les fichiers d'un torrent : ajout impossible (ou active les liens dans les réglages)")
+	return copyPlan{}, errors.New(q.Kind() + " ne sait pas renommer les fichiers d'un torrent : ajout impossible (ou active les liens dans les réglages)")
+}
+
+// CanPlaceOnCopy dit si PlaceOnCopy trouverait une stratégie, sans rien ajouter
+// au client : l'erreur est la raison du refus.
+func (e *Engine) CanPlaceOnCopy(ctx context.Context, tg Target, cfg *config.Config, link Linker, t *torrent.Torrent, save, self string, local []torrent.File, pairs []client.Rename, missing []torrent.File, all []client.Torrent) error {
+	_, err := e.planPlace(ctx, tg, cfg, link, t, save, self, local, pairs, missing, all)
+	return err
+}
+
+// CanPlaceLinked dit si PlaceLinked trouverait la place de ses liens.
+func (e *Engine) CanPlaceLinked(tg Target, t *torrent.Torrent, save string, pairs []client.Rename, all []client.Torrent) error {
+	_, _, err := linkedPairs(tg, t, save, pairs, all)
+	return err
+}
+
+// PlaceOnCopy pose le .torrent t sur une copie locale aux noms éventuellement
+// différents : save est le dossier (vu par le client) qui la contient, local
+// ses fichiers (chemins relatifs à save), self son emplacement dans le client
+// s'il y est, sinon "". link crée les liens du dernier recours (nil : aucun).
+// Mêmes stratégies, dans l'ordre, que « Même vidéo » (voir planPlace). Rend le
+// hash ajouté et le détail ; un refus avant tout ajout rend hash == "" et une
+// erreur (un *LinkError pour une raison de liens).
+func (e *Engine) PlaceOnCopy(ctx context.Context, tg Target, cfg *config.Config, link Linker, key, id string, raw []byte, t *torrent.Torrent, save, self string, local []torrent.File, pairs []client.Rename, missing []torrent.File, all []client.Torrent) (hash, detail string, err error) {
+	pl, err := e.planPlace(ctx, tg, cfg, link, t, save, self, local, pairs, missing, all)
+	if err != nil {
+		return "", "", err
+	}
+	switch pl.kind {
+	case placeSame:
+		hash, err = e.AddAndVerify(ctx, tg, cfg, key, id, raw, pl.dest)
+		where := "sur ta copie, rien ne bouge sur le disque"
+		if pl.d != "" {
+			where = "dans le dossier « " + pl.d + " » de ta copie, rien ne bouge sur le disque"
+		}
+		return hash, "posée " + where, err
+	case placeStrip:
+		hash, _, err = e.addAndRename(ctx, tg, cfg, key, id, raw, save, pl.ren, true)
+		return hash, "ajoutée sans le dossier « " + pl.wr + " » du .torrent, rien ne bouge sur le disque", err
+	case placeRename:
+		var n int
+		hash, n, err = e.addAndRename(ctx, tg, cfg, key, id, raw, save, pl.ren, false)
+		return hash, fmt.Sprintf("%d nom%s ajusté%s dans le client, rien ne bouge sur le disque", n, plural(n), plural(n)), err
+	}
+	return e.sameVideoLinked(ctx, tg, cfg, key, id, link, raw, t, save, pairs, all)
 }
 
 // PlaceLinked : la dernière stratégie de PlaceOnCopy seule, par liens dans le
@@ -376,9 +431,9 @@ func (e *Engine) PlaceLinked(ctx context.Context, tg Target, cfg *config.Config,
 	return e.sameVideoLinked(ctx, tg, cfg, key, id, link, raw, t, save, pairs, all)
 }
 
-// sameVideoLinked : comme addLinked, pour les seuls fichiers appariés ; les
-// annexes manquantes seront téléchargées dans le dossier de liens.
-func (e *Engine) sameVideoLinked(ctx context.Context, tg Target, cfg *config.Config, key, id string, link Linker, raw []byte, t *torrent.Torrent, save string, pairs []client.Rename, all []client.Torrent) (string, string, error) {
+// linkedPairs : les liens à poser pour les fichiers appariés, dans le dossier de
+// liens de tg, et le refus (un *LinkError) quand un torrent y a déjà la place.
+func linkedPairs(tg Target, t *torrent.Torrent, save string, pairs []client.Rename, all []client.Torrent) (string, []links.Pair, error) {
 	dir := strings.TrimSpace(tg.LinksDir)
 	size := map[int]int64{}
 	for _, f := range t.Files {
@@ -396,8 +451,18 @@ func (e *Engine) sameVideoLinked(ctx context.Context, tg Target, cfg *config.Con
 	}
 	for root := range roots {
 		if occupied(all, clientJoin(dir, root)) {
-			return "", "", &LinkError{Reason: "« " + root + " » est déjà l'emplacement d'un torrent dans ton dossier de liens"}
+			return "", nil, &LinkError{Reason: "« " + root + " » est déjà l'emplacement d'un torrent dans ton dossier de liens"}
 		}
+	}
+	return dir, lp, nil
+}
+
+// sameVideoLinked : comme addLinked, pour les seuls fichiers appariés ; les
+// annexes manquantes seront téléchargées dans le dossier de liens.
+func (e *Engine) sameVideoLinked(ctx context.Context, tg Target, cfg *config.Config, key, id string, link Linker, raw []byte, t *torrent.Torrent, save string, pairs []client.Rename, all []client.Torrent) (string, string, error) {
+	dir, lp, err := linkedPairs(tg, t, save, pairs, all)
+	if err != nil {
+		return "", "", err
 	}
 	hash, err := e.linkAndAdd(ctx, tg, cfg, link, dir, lp, key, id, raw)
 	return hash, fmt.Sprintf("%d lien%s physique%s dans « %s », ta copie n'est pas touchée", len(lp), plural(len(lp)), plural(len(lp)), dir), err

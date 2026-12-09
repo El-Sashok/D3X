@@ -64,21 +64,10 @@ func renamedOf(p *maketorrent.Plan, raw []byte) (t *torrent.Torrent, local []tor
 	return t, nil
 }
 
-// sideTotal : la taille des annexes du plan, plafonnée à crossseed.SideFilesMax.
-func sideTotal(p *maketorrent.Plan) int64 {
-	var n int64
-	for _, f := range p.Files {
-		if crossseed.IsSideFile(f.Rel) {
-			n += f.Size
-		}
-	}
-	return min(n, crossseed.SideFilesMax)
-}
-
 // reusable apparie les fichiers du .torrent t à ceux du plan p, sans exiger les
 // mêmes noms : files est la liste des fichiers locaux dans l'ordre de t, et
-// extra les fichiers du plan laissés hors du .torrent (des annexes). Sans
-// bourrage, aux noms lus tels quels, avec des morceaux de taille raisonnable.
+// extra les fichiers du plan laissés hors du .torrent, quel que soit leur
+// type ou leur taille. Sans bourrage, aux noms lus tels quels, avec des morceaux de taille raisonnable.
 // Sinon, why dit l'écart.
 func reusable(p *maketorrent.Plan, t *torrent.Torrent) (files []maketorrent.Entry, extra []maketorrent.Entry, why string) {
 	if t.Lossy {
@@ -107,19 +96,10 @@ func reusable(p *maketorrent.Plan, t *torrent.Torrent) (files []maketorrent.Entr
 		used[li] = true
 		files[i] = p.Files[li]
 	}
-	var side int64
 	for i, f := range p.Files {
-		if used[i] {
-			continue
+		if !used[i] {
+			extra = append(extra, f)
 		}
-		if !crossseed.IsSideFile(f.Rel) {
-			return nil, nil, "fichier en plus qui n'est pas une annexe : " + f.Rel
-		}
-		side += f.Size
-		extra = append(extra, f)
-	}
-	if side > crossseed.SideFilesMax {
-		return nil, nil, "annexes en plus trop grosses"
 	}
 	return files, extra, ""
 }
@@ -215,6 +195,16 @@ func cachedReuse(p *maketorrent.Plan) ([]byte, bool) {
 	return raw, why == ""
 }
 
+// busyPercent : la part du torrent, en entier, déjà sur le disque ; Progress ne
+// compte que les fichiers sélectionnés.
+func busyPercent(e client.Torrent) int {
+	f := e.Progress
+	if e.Size < e.TotalSize {
+		f *= float64(e.Size) / float64(e.TotalSize)
+	}
+	return int(f * 100)
+}
+
 // seedsRelease : le client de l, qui voit le dossier parent de la release où
 // place le dit, a-t-il pour contenu de e la release elle-même (le dossier, ou
 // le fichier seul) ? Un sous-dossier, ou le dossier d'enregistrement d'un
@@ -223,19 +213,19 @@ func seedsRelease(e client.Torrent, dir, name string) bool {
 	return client.SamePath(names.FromDisk(e.ContentPath), crossseed.ClientJoin(dir, name))
 }
 
-// reuseFromClients cherche, dans tous les clients réglés, un torrent des mêmes
-// fichiers que le plan, sous le nom et les chemins qu'il a, où qu'il soit rangé
-// et quel que soit son avancement : les empreintes valent pour toute copie des
-// mêmes fichiers. Les torrents dont le contenu est le dossier (ou le fichier)
-// de la release, tel que le client le voit, passent d'abord, quelles que soient
-// leur taille et leur nom : le client sait lequel la couvre. Puis la taille
-// présélectionne (le dossier peut avoir des annexes en plus). Le premier dont
-// les fichiers s'apparient à ceux du plan, et dont quelques morceaux de chaque
-// fichier se retrouvent sur la source, sert à refaire le .torrent avec ses
-// empreintes et ses noms. Aucune erreur n'est remontée : ok vaut faux, et le
-// journal dit pourquoi, sauf pour un job annulé. progress reçoit le nom du
-// client dont le .torrent est relu, puis les morceaux relus et leur total.
-func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source, p *maketorrent.Plan, createdBy string, progress func(client string, done, total int)) (raw []byte, pieceLength int64, ok bool) {
+// reuseFromClients reprend le .torrent du torrent de tes clients qui seede ce
+// dossier (ou ce fichier seul), tel que le client le voit, quel que soit le
+// client, le nom ou la taille de ce torrent : il fait foi. Tous ses fichiers
+// doivent s'apparier à ceux du plan, les fichiers locaux en plus sont laissés
+// hors du .torrent quel que soit leur type ou leur taille, et quelques morceaux
+// de chaque fichier doivent se retrouver sur la source. Le premier qui passe
+// sert à refaire le .torrent avec ses empreintes et ses noms ; sinon il faut
+// hacher. Aucune erreur n'est remontée : ok vaut faux, et le journal dit
+// pourquoi, sauf pour un job annulé. Un de ces torrents encore en
+// téléchargement ou en vérification arrête tout : busy dit alors quel client et
+// où il en est, et rien n'est repris ni haché. progress reçoit le nom du client
+// dont le .torrent est relu, puis les morceaux relus et leur total.
+func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source, p *maketorrent.Plan, createdBy string, progress func(client string, done, total int)) (raw []byte, pieceLength int64, ok bool, busy string) {
 	logf := func(format string, a ...any) {
 		if !errors.Is(ctx.Err(), context.Canceled) {
 			log.Printf("reprise du .torrent de %s : "+format, append([]any{p.Name}, a...)...)
@@ -247,12 +237,9 @@ func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source
 	for _, d := range down {
 		logf("liste de %s illisible : %s", d.Name, d.Error)
 	}
-	low := p.Total - sideTotal(p)
 	found := false
-	tried := map[string]bool{}
 	try := func(l crossseed.Listed, e client.Torrent, what string) ([]byte, int64, bool) {
 		found = true
-		tried[l.Target.ID+"/"+e.Hash] = true
 		ectx, ecancel := context.WithTimeout(ctx, reuseClientTimeout)
 		b, err := l.Target.Client.Export(ectx, e.Hash)
 		ecancel()
@@ -265,7 +252,7 @@ func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source
 			logf(".torrent de %s illisible : %v", what, err)
 			return nil, 0, false
 		}
-		files, _, why := reusable(p, t)
+		files, extra, why := reusable(p, t)
 		if files == nil {
 			logf("%s ne correspond pas : %s", what, why)
 			return nil, 0, false
@@ -281,36 +268,44 @@ func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source
 			return nil, 0, false
 		}
 		logf("empreintes de %s reprises", what)
+		if len(extra) > 0 {
+			skipped := make([]string, len(extra))
+			for i, f := range extra {
+				skipped[i] = f.Rel
+			}
+			logf("fichiers du dossier laissés hors du .torrent : %s", strings.Join(skipped, ", "))
+		}
 		return out, t.PieceLength, true
 	}
 	parent := src.Dir(p.Root)
 	var entries []string
-	for _, l := range lists {
+	dirs := make([]string, len(lists))
+	for i, l := range lists {
 		if entries == nil && !pathmap.Covers(parent, l.Target.PathMap) {
 			entries = src.Names(ctx, parent)
 		}
-		dir := place(l.Target, l.List, parent, entries, onMachine(src, l.Target.Host)).dir
+		dirs[i] = place(l.Target, l.List, parent, entries, onMachine(src, l.Target.Host)).dir
+	}
+	for i, l := range lists {
 		for _, e := range l.List {
-			if !seedsRelease(e, dir, p.Name) {
-				continue
-			}
-			if out, pl, ok := try(l, e, "torrent qui seede ce dossier "+e.Hash); ok {
-				return out, pl, true
+			if seedsRelease(e, dirs[i], p.Name) && (e.Progress < 1 || e.Downloading || e.Checking || e.Size < e.TotalSize) {
+				logf("le dossier est encore en téléchargement dans %s : arrêt", l.Target.Name)
+				return nil, 0, false, fmt.Sprintf("%s télécharge encore ce dossier (%d %%) : attends la fin du téléchargement, puis rouvre la release", l.Target.Name, busyPercent(e))
 			}
 		}
 	}
-	for _, l := range lists {
+	for i, l := range lists {
 		for _, e := range l.List {
-			if tried[l.Target.ID+"/"+e.Hash] || e.TotalSize < low || e.TotalSize > p.Total {
+			if !seedsRelease(e, dirs[i], p.Name) {
 				continue
 			}
-			if out, pl, ok := try(l, e, e.Hash); ok {
-				return out, pl, true
+			if out, pl, ok := try(l, e, "torrent qui seede ce dossier "+e.Hash); ok {
+				return out, pl, true, ""
 			}
 		}
 	}
 	if !found {
-		logf("aucun torrent de taille compatible dans tes clients")
+		logf("aucun torrent de tes clients ne seede ce dossier : hachage complet")
 	}
-	return nil, 0, false
+	return nil, 0, false, ""
 }

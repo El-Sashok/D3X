@@ -704,6 +704,14 @@ func (e *Engine) AddAndVerify(ctx context.Context, tg Target, cfg *config.Config
 	return hash, nil
 }
 
+// NoLinkerReason : pourquoi une publication n'a pas de créateur de liens.
+func NoLinkerReason(cfg *config.Config) string {
+	if cfg == nil || !cfg.Links.On || !cfg.Links.Publish {
+		return "les liens pour les publications sont éteints (Réglages ▸ Liens)"
+	}
+	return "pas de dossier de liens pour ce client (Réglages ▸ Liens)"
+}
+
 // AddLinked range la release dans le dossier de liens du client tg : chaque
 // fichier du .torrent y devient un lien vers le même chemin sous srcDir (le
 // dossier d'origine, vu par le client), puis le torrent est ajouté à l'arrêt
@@ -713,15 +721,11 @@ func (e *Engine) AddAndVerify(ctx context.Context, tg Target, cfg *config.Config
 // n'est resté sur le disque : l'appelant peut se replier sur les fichiers
 // d'origine. ErrInClient garde son sens (liens retirés).
 func (e *Engine) AddLinked(ctx context.Context, tg Target, cfg *config.Config, key, id string, raw []byte, srcDir string) (string, error) {
-	reason := "pas de dossier de liens pour ce client (Réglages ▸ Liens)"
-	if cfg == nil || !cfg.Links.On || !cfg.Links.Publish {
-		reason = "les liens pour les publications sont éteints (Réglages ▸ Liens)"
-	}
 	// Le serveur installe toujours un créateur de liens : sans lui, c'est
 	// forcément le réglage éteint ou l'absence de dossier de liens.
 	link := e.PublishLinker(cfg, tg)
 	if link == nil {
-		return "", &LinkError{Reason: reason}
+		return "", &LinkError{Reason: NoLinkerReason(cfg)}
 	}
 	t, err := torrent.Parse(raw)
 	if err != nil {

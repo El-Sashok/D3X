@@ -64,10 +64,23 @@ func (e *Engine) waitJob(l *lot, id string, done func(*publish.Job) bool, hard b
 
 const goneNoRepublish = " : jamais republiée par un lot, « Revoir » si la raison ne s'applique plus"
 
+// reuseNote : la simulation ne hache rien, mais le vrai lot reprend le .torrent
+// d'un client, et le doublon se revérifie alors avec ses empreintes.
+func reuseNote(j *publish.Job) string {
+	if !j.ReuseOn {
+		return ""
+	}
+	return " · le vrai lot revérifiera le doublon avec le .torrent repris de ton client"
+}
+
 // settleDup relit le doublon du job prêt : le .torrent repris d'un client n'a
 // pas les empreintes du dossier, et publish refait la recherche avec les siennes
-// (Duplicate, Gone, DupError). Faux : la release est rangée, le job annulé.
+// (Duplicate, Gone, DupError). Un job dont la recherche n'a pas été refaite
+// (DupRedone) n'a rien à relire. Faux : la release est rangée, le job annulé.
 func (e *Engine) settleDup(l *lot, en *Entry, j *publish.Job, cancel func()) bool {
+	if !j.DupRedone {
+		return true
+	}
 	switch {
 	case j.DupError != "":
 		cancel()
@@ -85,7 +98,7 @@ func (e *Engine) settleDup(l *lot, en *Entry, j *publish.Job, cancel func()) boo
 }
 
 // waitReady attend la fin du hachage. Faux : le lot s'est arrêté (job
-// annulé, release laissée dans son état) ou le .torrent a échoué (erreur).
+// annulé, release laissée dans son état) ou le .torrent a échoué (erreur, ou « à vérifier » quand un client télécharge encore le dossier).
 func (e *Engine) waitReady(l *lot, en *Entry, j *publish.Job, cancel func()) (*publish.Job, bool) {
 	j2, err := e.waitJob(l, j.ID, func(x *publish.Job) bool { return x.State != publish.StHashing }, false)
 	if err == ErrStopped {
@@ -94,13 +107,18 @@ func (e *Engine) waitReady(l *lot, en *Entry, j *publish.Job, cancel func()) (*p
 	}
 	if err != nil || j2.State != publish.StReady {
 		cancel()
-		msg := "le .torrent n'a pas pu être fabriqué"
+		msg, state := "le .torrent n'a pas pu être fabriqué", "error"
 		if err != nil {
 			msg = err.Error()
-		} else if j2.Error != "" {
-			msg = j2.Error
+		} else {
+			if j2.Error != "" {
+				msg = j2.Error
+			}
+			if j2.FolderBusy {
+				state = "review"
+			}
 		}
-		e.decide(l.src, en, "error", msg, "")
+		e.decide(l.src, en, state, msg, "")
 		return nil, false
 	}
 	return j2, true
@@ -380,19 +398,7 @@ func (e *Engine) process(l *lot, en *Entry) {
 	}
 	// Vérification ratée : erreur, et non une release simulée ou publiée sans
 	// savoir si un REPACK l'a remplacée.
-	// La taille cherchée est celle du .torrent qui partira, repris d'un client
-	// ou haché : on l'attend, sauf pour une simulation (rien n'est haché) ou une
-	// release qui va à vérifier de toute façon.
-	size := j.Total
-	if len(reasons) == 0 && !o.Sim {
-		jr, ok := e.waitReady(l, en, j, cancel)
-		if !ok || !e.settleDup(l, en, jr, cancel) {
-			return
-		}
-		j = jr
-		size, _ = j.TorrentSize()
-	}
-	redo, err := e.deps.Redo(ctx, name, size, tmdbRef, catSlug)
+	redo, err := e.deps.Redo(ctx, name, j.Total, tmdbRef, catSlug)
 	if err != nil {
 		cancel()
 		e.decide(src, en, "error", "recherche des REPACK sur V3X impossible : "+err.Error(), "")
@@ -433,10 +439,29 @@ func (e *Engine) process(l *lot, en *Entry) {
 	summary := strings.Join(parts, " · ")
 	if o.Sim {
 		cancel() // le hachage s'arrête ; fini, le .torrent reste en cache pour le vrai lot
-		e.decide(src, en, "simulated", "serait publiée : "+summary, "")
+		e.decide(src, en, "simulated", "serait publiée : "+summary+reuseNote(j), "")
 		return
 	}
 
+	j, ok := e.waitReady(l, en, j, cancel)
+	if !ok || !e.settleDup(l, en, j, cancel) {
+		return
+	}
+	// Le .torrent repris d'un client n'a pas forcément la taille du dossier : le
+	// REPACK se cherche aussi à la sienne.
+	if size, _ := j.TorrentSize(); size != j.Total {
+		redo, err = e.deps.Redo(ctx, name, size, tmdbRef, catSlug)
+		if err != nil {
+			cancel()
+			e.decide(src, en, "error", "recherche des REPACK sur V3X impossible : "+err.Error(), "")
+			return
+		}
+		if redo != "" {
+			cancel()
+			e.decide(src, en, "review", "un REPACK de cette release est déjà sur V3X : « "+redo+" »", "")
+			return
+		}
+	}
 	ownNfo := ""
 	if o.KeepNfo {
 		ownNfo = e.localNfo(ctx, j)

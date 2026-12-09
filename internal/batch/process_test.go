@@ -900,3 +900,116 @@ func TestProcessRetryErrors(t *testing.T) {
 		t.Errorf("journal : %v", k)
 	}
 }
+
+// Le REPACK se cherche avant d'attendre le hachage, à la taille du dossier :
+// une release qui a un REPACK n'attend pas un .torrent qui ne servira pas.
+// Un .torrent repris d'une autre taille refait la recherche avec la sienne.
+func TestLotRedoBeforeHashKept(t *testing.T) {
+	t.Run("avant le hachage", func(t *testing.T) {
+		d, p := happy(releases.Entry{Name: "A", Path: "/r/A", Video: true, Size: 10})
+		p.make = func(path string) *publish.Job {
+			j := videoJob(path)
+			j.State = publish.StHashing
+			return j
+		}
+		var hashing atomic.Bool
+		d.redo = func(string) (string, error) {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			hashing.Store(p.jobs["job-/r/A"].State == publish.StHashing)
+			return "A.REPACK", nil
+		}
+		r := run(t, quick(d), Options{}, "/r/A")
+		en := r.Entries[0]
+		if en.State != "review" || !strings.Contains(en.Detail, "un REPACK de cette release est déjà sur V3X") || !hashing.Load() {
+			t.Fatalf("REPACK décidé avant la fin du hachage : %+v, en hachage %v", en, hashing.Load())
+		}
+		if len(d.redoSizes) != 1 || d.redoSizes[0] != 5<<30 || !d.wasCancelled("job-/r/A") {
+			t.Fatalf("tailles cherchées %v", d.redoSizes)
+		}
+	})
+	t.Run("taille du .torrent repris", func(t *testing.T) {
+		d, p := happy(releases.Entry{Name: "A", Path: "/r/A", Video: true, Size: 10})
+		p.make = func(path string) *publish.Job {
+			j := videoJob(path)
+			j.TorrentTotal, j.TorrentFiles = 4<<30, 1
+			return j
+		}
+		d.redo = func(string) (string, error) {
+			if len(d.redoSizes) == 2 {
+				return "A.REPACK", nil
+			}
+			return "", nil
+		}
+		r := run(t, quick(d), Options{}, "/r/A")
+		en := r.Entries[0]
+		if en.State != "review" || !strings.Contains(en.Detail, "un REPACK de cette release est déjà sur V3X") {
+			t.Fatalf("REPACK à la taille reprise : %+v", en)
+		}
+		if len(d.redoSizes) != 2 || d.redoSizes[0] != 5<<30 || d.redoSizes[1] != 4<<30 {
+			t.Fatalf("tailles cherchées %v", d.redoSizes)
+		}
+	})
+	t.Run("même taille", func(t *testing.T) {
+		d, _ := happy(releases.Entry{Name: "A", Path: "/r/A", Video: true, Size: 10})
+		r := run(t, quick(d), Options{}, "/r/A")
+		if en := r.Entries[0]; en.State != "published" || len(d.redoSizes) != 1 {
+			t.Fatalf("%+v, tailles cherchées %v", en, d.redoSizes)
+		}
+	})
+}
+
+// Une fiche gardée dont le job est prêt avec une fiche retirée est publiée
+// comme avant : la recherche du doublon n'est relue que pour un .torrent repris.
+func TestLotReadyGoneUnchanged(t *testing.T) {
+	for _, redone := range []bool{false, true} {
+		d, p := happy(releases.Entry{Name: "X", Path: "/r/X", Video: true, Size: 10})
+		p.make = func(path string) *publish.Job {
+			j := videoJob(path)
+			j.Gone, j.DupRedone = &v3x.Gone{Status: "removed"}, redone
+			return j
+		}
+		d.last = map[string]journal.Event{"/r/X": {Kind: "batch_ready"}}
+		d.prepared = func(key string) (*Prepared, bool) {
+			return &Prepared{Name: "X", Fields: map[string]string{"releaseName": "X", "categoryId": "11"}}, key == "/r/X"
+		}
+		d.requests = func(string) (json.RawMessage, error) { return nil, nil }
+		en := run(t, quick(d), Options{}, "/r/X").Entries[0]
+		if redone && (en.State != "review" || !strings.Contains(en.Detail, "« Revoir »")) {
+			t.Fatalf("recherche refaite : fiche retirée à vérifier : %+v", en)
+		}
+		if !redone && en.State != "published" {
+			t.Fatalf("recherche non refaite : publiée comme avant : %+v", en)
+		}
+	}
+}
+
+func TestLotSimNotesReuse(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		d, p := happy(releases.Entry{Name: "A", Path: "/r/A", Video: true, Size: 10})
+		p.make = func(path string) *publish.Job {
+			j := videoJob(path)
+			j.ReuseOn = on
+			return j
+		}
+		en := run(t, quick(d), Options{Sim: true}, "/r/A").Entries[0]
+		if en.State != "simulated" || !strings.HasPrefix(en.Detail, "serait publiée : ") || strings.Contains(en.Detail, "revérifiera le doublon avec le .torrent repris") != on {
+			t.Fatalf("reprise %v : %+v", on, en)
+		}
+	}
+}
+
+// Un client qui télécharge encore le dossier : la release va à vérifier, avec
+// la raison du client, sans doublon ni REPACK à chercher plus loin.
+func TestLotFolderBusyToReview(t *testing.T) {
+	d, p := happy(releases.Entry{Name: "A", Path: "/r/A", Video: true, Size: 10})
+	p.make = func(path string) *publish.Job {
+		j := videoJob(path)
+		j.State, j.Error, j.FolderBusy = publish.StError, "qBittorrent télécharge encore ce dossier (50 %) : attends la fin du téléchargement, puis rouvre la release", true
+		return j
+	}
+	en := run(t, quick(d), Options{}, "/r/A").Entries[0]
+	if en.State != "review" || !strings.Contains(en.Detail, "qBittorrent télécharge encore ce dossier (50 %)") {
+		t.Fatalf("%+v", en)
+	}
+}

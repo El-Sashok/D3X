@@ -93,9 +93,15 @@ type Job struct {
 	// ReuseSkipped : les fichiers du dossier laissés hors du .torrent.
 	ReuseName    string   `json:"reuseName,omitempty"`
 	ReuseSkipped []string `json:"reuseSkipped,omitempty"`
-	InfoHash     string   `json:"infoHash,omitempty"`
-	Error        string   `json:"error,omitempty"`
-	ErrorBody    string   `json:"errorBody,omitempty"`
+	// FolderBusy : la reprise s'est arrêtée parce qu'un client télécharge encore le
+	// dossier (Error le dit). DupRedone : le doublon a été recherché aussi avec la
+	// signature du .torrent repris. ReuseOn : la reprise du .torrent d'un client est réglée.
+	FolderBusy bool   `json:"-"`
+	DupRedone  bool   `json:"-"`
+	ReuseOn    bool   `json:"-"`
+	InfoHash   string `json:"infoHash,omitempty"`
+	Error      string `json:"error,omitempty"`
+	ErrorBody  string `json:"errorBody,omitempty"`
 	// DupError : la recherche de doublon sur V3X n'a pas répondu (la raison) ;
 	// Duplicate et Gone ne disent alors rien. Publier passe outre (le site
 	// refuse un doublon à l'envoi) ; le Lot ne range pas la release sans savoir.
@@ -292,7 +298,7 @@ func (m *Manager) StartCtx(parent context.Context, src source.Source, where stri
 	// Le client qui seedera, et où il voit le dossier parent.
 	j.setPlace(pick(ctx, env, src, src.Dir(plan.Root)), cfg)
 	if cfg.ReuseClientTorrent {
-		j.reuseEnv, j.dupCtx = env, context.WithoutCancel(parent)
+		j.reuseEnv, j.dupCtx, j.ReuseOn = env, context.WithoutCancel(parent), true
 	}
 
 	// L'annulation existe avant le hachage : posée dans la goroutine, elle
@@ -345,8 +351,11 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 			m.mu.Lock()
 			j.Reusing = true
 			m.mu.Unlock()
-			var pl int64
-			raw, pl, reused = reuseFromClients(ctx, j.reuseEnv, j.src, j.plan, "D3X "+m.version, func(client string, done, total int) {
+			var (
+				pl   int64
+				busy string
+			)
+			raw, pl, reused, busy = reuseFromClients(ctx, j.reuseEnv, j.src, j.plan, "D3X "+m.version, func(client string, done, total int) {
 				m.mu.Lock()
 				j.ReuseClient, j.ReuseDone, j.ReuseTotal = client, done, total
 				m.mu.Unlock()
@@ -356,6 +365,13 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 			}
 			m.mu.Lock()
 			j.Reusing = false
+			if busy != "" {
+				if j.State == StHashing {
+					j.State, j.Error, j.FolderBusy = StError, busy, true
+				}
+				m.mu.Unlock()
+				return
+			}
 			if reused {
 				j.PieceLength, j.Reused = pl, true
 				j.ReuseName, j.ReuseSkipped = reuseDiff(raw, j.plan)
@@ -387,7 +403,10 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 		searched bool
 	)
 	if reused && perr == nil && (t.ContentHash != j.plan.ContentHash || t.SizeHash != j.plan.SizeHash || t.Total != j.plan.Total) {
-		dup, gone, dupWhy = findDuplicate(j.dupCtx, j.reuseEnv.V3X, t.ContentHash, t.SizeHash, t.Total)
+		dctx, stop := context.WithCancel(j.dupCtx)
+		defer stop()
+		defer context.AfterFunc(ctx, stop)()
+		dup, gone, dupWhy = findDuplicate(dctx, j.reuseEnv.V3X, t.ContentHash, t.SizeHash, t.Total)
 		searched = true
 		if ctx.Err() != nil {
 			return
@@ -419,7 +438,17 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 		}
 	}
 	if searched {
-		j.Duplicate, j.Gone, j.DupError = dup, gone, dupWhy
+		j.DupRedone = true
+		if j.Duplicate == nil {
+			j.Duplicate = dup
+		}
+		if j.Gone == nil {
+			j.Gone = gone
+		}
+		j.DupError = ""
+		if j.Duplicate == nil && j.Gone == nil {
+			j.DupError = dupWhy
+		}
 	}
 	if j.State == StHashing {
 		j.State = StReady
@@ -661,15 +690,63 @@ func (m *Manager) seed(ctx context.Context, j *Job, t crossseed.Target, cfg *con
 	return err
 }
 
+// copyLinker : le créateur de liens du seed sur une copie, quand viaLinks le
+// demande ; sans lui, note dit pourquoi les liens sont impossibles.
+func (m *Manager) copyLinker(cfg *config.Config, t crossseed.Target, viaLinks bool) (link crossseed.Linker, note string) {
+	if !viaLinks {
+		return nil, ""
+	}
+	if link = m.engine.PublishLinker(cfg, t); link == nil {
+		return nil, "liens impossibles : " + crossseed.NoLinkerReason(cfg)
+	}
+	return link, ""
+}
+
+// copyPairs apparie les fichiers du .torrent à ceux du dossier ; un fichier du
+// .torrent sans équivalent refuse le seed.
+func copyPairs(tt *torrent.Torrent, local []torrent.File) ([]client.Rename, error) {
+	pairs, missing := crossseed.PairSubset(tt.Files, local)
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("%d fichier(s) du .torrent de V3X sans équivalent dans ton dossier, dont « %s »", len(missing), missing[0].Path)
+	}
+	return pairs, nil
+}
+
+// placeable refuse, avant l'envoi à V3X, un .torrent repris que seedOnCopy ne
+// saurait poser sur le dossier : mêmes stratégies, rien n'est ajouté au client.
+// Un client dont la liste est illisible laisse passer, comme clientSees.
+func (m *Manager) placeable(ctx context.Context, t crossseed.Target, cfg *config.Config, tt *torrent.Torrent, clientDir string, local []torrent.File, viaLinks bool) error {
+	pairs, err := copyPairs(tt, local)
+	if err != nil {
+		return err
+	}
+	list, err := t.Client.List(ctx, nil)
+	if err != nil {
+		return nil
+	}
+	link, _ := m.copyLinker(cfg, t, viaLinks)
+	if link != nil {
+		err := m.engine.CanPlaceLinked(t, tt, clientDir, pairs, list)
+		var le *crossseed.LinkError
+		if err == nil || !errors.As(err, &le) {
+			return nil
+		}
+	}
+	if err := m.engine.CanPlaceOnCopy(ctx, t, cfg, nil, tt, clientDir, "", local, pairs, nil, list); err != nil {
+		return errors.New("rien n'est envoyé à V3X : le .torrent repris de ton client n'a pas les noms de ton dossier, et " + t.Name + " ne pourra pas le poser dessus. " + err.Error())
+	}
+	return nil
+}
+
 // seedOnCopy pose le .torrent sur le dossier local dont les noms diffèrent des
 // siens (.torrent repris d'un client) : par liens si viaLinks (liens impossibles :
 // repli sur les noms ajustés dans le client, raison dans LinksNote), rien ne
 // bouge sur le disque, le détail
 // est gardé dans PlaceNote. Renvoie l'erreur de l'ajout, ErrInClient comprise.
 func (m *Manager) seedOnCopy(ctx context.Context, j *Job, t crossseed.Target, cfg *config.Config, key, id string, raw []byte, tt *torrent.Torrent, clientDir string, local []torrent.File, viaLinks bool) error {
-	pairs, missing := crossseed.PairSubset(tt.Files, local)
-	if len(missing) > 0 {
-		return fmt.Errorf("%d fichier(s) du .torrent de V3X sans équivalent dans ton dossier, dont « %s »", len(missing), missing[0].Path)
+	pairs, err := copyPairs(tt, local)
+	if err != nil {
+		return err
 	}
 	if clientDir != "" {
 		if unseen := crossseed.UnseenFiles(ctx, t.Client, clientDir, local); unseen != "" {
@@ -680,11 +757,8 @@ func (m *Manager) seedOnCopy(ctx context.Context, j *Job, t crossseed.Target, cf
 	if err != nil {
 		return err
 	}
-	var link crossseed.Linker
-	if viaLinks {
-		link = m.engine.PublishLinker(cfg, t)
-	}
-	via, detail, note := "copy", "", ""
+	link, note := m.copyLinker(cfg, t, viaLinks)
+	via, detail := "copy", ""
 	linked := false
 	if link != nil {
 		_, _, err = m.engine.PlaceLinked(ctx, t, cfg, link, key, id, raw, tt, clientDir, pairs, list)
@@ -718,27 +792,32 @@ func (m *Manager) clientSees(ctx context.Context, env *crossseed.Env, j *Job, ra
 	clientID, dir, viaLinks, linksDir, plan, reused := j.Client, j.ClientDir, j.Links, j.LinksDir, j.plan, j.Reused
 	m.mu.Unlock()
 	t := env.Get(clientID)
-	if t == nil || dir == "" {
+	if t == nil {
 		return nil
 	}
-	var local []torrent.File
+	var (
+		tt    *torrent.Torrent
+		local []torrent.File
+	)
 	if reused {
-		_, local = renamedOf(plan, raw)
+		tt, local = renamedOf(plan, raw)
 	}
-	var p string
-	if local != nil {
-		p = crossseed.UnseenFiles(ctx, t.Client, dir, local)
-	} else {
-		p = crossseed.UnseenRelease(ctx, t.Client, dir, raw)
+	if dir != "" {
+		var p string
+		if local != nil {
+			p = crossseed.UnseenFiles(ctx, t.Client, dir, local)
+		} else {
+			p = crossseed.UnseenRelease(ctx, t.Client, dir, raw)
+		}
+		// Par liens, le client lira son dossier de liens, pas l'origine.
+		if p != "" && !(viaLinks && linksDir != "" && crossseed.Unseen(ctx, t.Client, []string{linksDir}) == "") {
+			return crossseed.UnseenError(p, t.Name)
+		}
 	}
-	if p == "" {
+	if local == nil {
 		return nil
 	}
-	// Par liens, le client lira son dossier de liens, pas l'origine.
-	if viaLinks && linksDir != "" && crossseed.Unseen(ctx, t.Client, []string{linksDir}) == "" {
-		return nil
-	}
-	return crossseed.UnseenError(p, t.Name)
+	return m.placeable(ctx, *t, pubConfig(env.Cfg), tt, dir, local, viaLinks)
 }
 
 // placement : un client et où il voit le dossier d'une release.

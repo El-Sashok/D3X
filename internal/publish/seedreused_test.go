@@ -181,3 +181,50 @@ func TestSeedOnCopyLinksChoice(t *testing.T) {
 		}
 	})
 }
+
+func TestSeedOnCopyNoLinkerNote(t *testing.T) {
+	parent, p, raw := renamedRelease(t, false)
+	m, j, tg, fc := seedFixture(t, p, parent)
+	j.Links, j.LinksDir = true, "/Liens"
+	if err := m.seed(context.Background(), j, tg, config.Defaults(), "pub:j1", "id1", raw); err != nil {
+		t.Fatal(err)
+	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if j.Links || !strings.HasPrefix(j.LinksNote, "liens impossibles : ") || j.SeedVia != "copy" || len(fc.renames) != 1 {
+		t.Fatalf("liens %v, note %q, via %q, renommages %v", j.Links, j.LinksNote, j.SeedVia, fc.renames)
+	}
+}
+
+// noRename : un client qui ne sait pas renommer les fichiers d'un torrent.
+type noRename struct{ client.Client }
+
+func (noRename) CanRename() bool { return false }
+
+func TestReusePlacementCheckedBeforeUpload(t *testing.T) {
+	parent, p, raw := renamedRelease(t, false)
+	fc := newFakeClient(t)
+	q, err := client.New(client.Options{URL: fc.srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc.listing = map[string][]string{parent: {filepath.Join(parent, "Fictive.Doc.S01.1080p-D3X")}}
+	tg := crossseed.Target{ID: "c1", Name: "Fictif", Client: noRename{q}}
+	site := newFakeSite(t)
+	clients := envOf(site, tg)
+	m := New(clients, crossseed.New(clients), "test")
+	j := &Job{ID: "j1", Name: p.Name, plan: p, ClientDir: parent, Client: "c1", Reused: true, State: StReady, raw: raw}
+	m.jobs[j.ID] = j
+	env, _ := m.clients()
+	err = m.clientSees(context.Background(), env, j, raw)
+	if err == nil || !strings.Contains(err.Error(), "Fictif") || !strings.Contains(err.Error(), "renommer") {
+		t.Fatalf("le client ne peut pas poser ce .torrent : %v", err)
+	}
+	if err := m.PublishCtx(context.Background(), j.ID, map[string]string{"categoryId": "11"}); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, func() bool { g, _ := m.Get(j.ID); return g.State != StPublishing })
+	if g, _ := m.Get(j.ID); g.State != StReady || g.Error == "" || site.uploaded != nil {
+		t.Fatalf("état %s, erreur %q, envoyé %d octets : rien ne doit partir", g.State, g.Error, len(site.uploaded))
+	}
+}
