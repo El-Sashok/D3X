@@ -94,17 +94,11 @@ type Job struct {
 	ReuseName    string   `json:"reuseName,omitempty"`
 	ReuseSkipped []string `json:"reuseSkipped,omitempty"`
 	// FolderBusy : la reprise s'est arrêtée parce qu'un torrent de tes clients qui
-	// seede le dossier est encore en cours (Error le dit). DupRedone : le doublon a
-	// été recherché aussi avec la signature du .torrent repris, RedoGone la fiche
-	// retirée que cette seconde recherche a trouvée. ReuseOn : la reprise du
-	// .torrent d'un client est réglée.
-	FolderBusy bool      `json:"folderBusy,omitempty"`
-	DupRedone  bool      `json:"-"`
-	RedoGone   *v3x.Gone `json:"-"`
-	ReuseOn    bool      `json:"-"`
-	InfoHash   string    `json:"infoHash,omitempty"`
-	Error      string    `json:"error,omitempty"`
-	ErrorBody  string    `json:"errorBody,omitempty"`
+	// seede le dossier est encore en cours (Error le dit).
+	FolderBusy bool   `json:"folderBusy,omitempty"`
+	InfoHash   string `json:"infoHash,omitempty"`
+	Error      string `json:"error,omitempty"`
+	ErrorBody  string `json:"errorBody,omitempty"`
 	// DupError : la recherche de doublon sur V3X n'a pas répondu (la raison) ;
 	// Duplicate et Gone ne disent alors rien. Publier passe outre (le site
 	// refuse un doublon à l'envoi) ; le Lot ne range pas la release sans savoir.
@@ -147,9 +141,8 @@ type Job struct {
 	raw     []byte
 	cancel  context.CancelFunc
 
-	reuseEnv   *crossseed.Env  // les clients où chercher un .torrent à reprendre
-	dupCtx     context.Context // les valeurs du contexte de Start (Retry du Lot), pour chercher le doublon du .torrent repris
-	dupContent string          // la signature des fichiers avec laquelle Duplicate a été trouvé
+	reuseEnv   *crossseed.Env // les clients où chercher un .torrent à reprendre
+	dupContent string         // la signature des fichiers avec laquelle Duplicate a été trouvé
 }
 
 // TorrentSize : la taille et le nombre de fichiers du .torrent qui part sur V3X.
@@ -251,10 +244,11 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-// Start liste la release, cherche un doublon sur V3X et lance le hachage. Rend
-// une copie de la tâche, comme Get : le hachage écrit la tâche vivante.
+// Start liste la release, cherche un doublon sur V3X et lance le hachage, ou la
+// reprise du .torrent d'un client si elle est réglée. Rend une copie de la
+// tâche, comme Get : le hachage écrit la tâche vivante.
 func (m *Manager) Start(src source.Source, where string) (*Job, error) {
-	return m.StartCtx(context.Background(), src, where)
+	return m.start(context.Background(), src, where, true)
 }
 
 // SearchError : la recherche de doublon sur V3X n'a pas répondu.
@@ -286,10 +280,15 @@ func (m *Manager) Duplicate(parent context.Context, src source.Source, where str
 	return d, nil
 }
 
-// StartCtx : Start avec le contexte de l'appelant. Le Lot y met son Retry
+// StartCtx : Start du Lot, avec le contexte de l'appelant. Le Lot y met son Retry
 // (v3x.WithRetry) : la recherche de doublon attend alors la pause demandée par
-// le site au lieu d'échouer. Le hachage, lui, ne dépend jamais de parent.
+// le site au lieu d'échouer. Le hachage, lui, ne dépend jamais de parent, et il
+// n'y a jamais de reprise du .torrent d'un client : le Lot hache toujours.
 func (m *Manager) StartCtx(parent context.Context, src source.Source, where string) (*Job, error) {
+	return m.start(parent, src, where, false)
+}
+
+func (m *Manager) start(parent context.Context, src source.Source, where string, reuse bool) (*Job, error) {
 	if err := private(src, where); err != nil {
 		return nil, err
 	}
@@ -334,8 +333,8 @@ func (m *Manager) StartCtx(parent context.Context, src source.Source, where stri
 	defer cancel()
 	// Le client qui seedera, et où il voit le dossier parent.
 	j.setPlace(pick(ctx, env, src, src.Dir(plan.Root)), cfg)
-	if cfg.ReuseClientTorrent {
-		j.reuseEnv, j.dupCtx, j.ReuseOn = env, context.WithoutCancel(parent), true
+	if reuse && cfg.ReuseClientTorrent {
+		j.reuseEnv = env
 	}
 
 	// L'annulation existe avant le hachage : posée dans la goroutine, elle
@@ -425,10 +424,7 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 		searched bool
 	)
 	if reused && perr == nil && (t.ContentHash != j.plan.ContentHash || t.SizeHash != j.plan.SizeHash || t.Total != j.plan.Total) {
-		dctx, stop := context.WithCancel(j.dupCtx)
-		defer stop()
-		defer context.AfterFunc(ctx, stop)()
-		dup, gone, dupWhy = findDuplicate(dctx, j.reuseEnv.V3X, t.ContentHash, t.SizeHash, t.Total)
+		dup, gone, dupWhy = findDuplicate(ctx, j.reuseEnv.V3X, t.ContentHash, t.SizeHash, t.Total)
 		searched = true
 		if ctx.Err() != nil {
 			return
@@ -460,7 +456,6 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 		}
 	}
 	if searched {
-		j.DupRedone, j.RedoGone = true, gone
 		if j.Duplicate == nil && dup != nil {
 			j.Duplicate, j.dupContent = dup, t.ContentHash
 		}

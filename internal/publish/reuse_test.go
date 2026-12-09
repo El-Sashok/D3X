@@ -929,30 +929,6 @@ func TestReuseDupSearchCanceled(t *testing.T) {
 			t.Fatal("la recherche du doublon continue après l'annulation du job")
 		}
 	})
-	t.Run("contexte du lot gardé", func(t *testing.T) {
-		parent, dir := release(t)
-		var want string
-		var calls atomic.Int32
-		site := matchSite(t, func(w http.ResponseWriter, r *http.Request, hash string) {
-			if hash == want && calls.Add(1) == 1 {
-				w.Header().Set("Retry-After", "0")
-				w.WriteHeader(http.StatusTooManyRequests)
-				return
-			}
-			matchJSON(w, nil)
-		})
-		m, _, tt := renamedManager(t, dir, parent, site)
-		want = tt.ContentHash
-		ctx := v3x.WithRetry(context.Background(), &v3x.Retry{})
-		j, err := m.StartCtx(ctx, source.Local{}, dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wait(t, func() bool { g, _ := m.Get(j.ID); return g.State == StReady || g.State == StError })
-		if g, _ := m.Get(j.ID); g.DupError != "" || calls.Load() != 2 {
-			t.Fatalf("erreur %q, %d recherches de la signature reprise : la pause du site doit être attendue", g.DupError, calls.Load())
-		}
-	})
 }
 
 // countHash : une source locale qui compte les hachages lancés.
@@ -1175,5 +1151,22 @@ func TestReuseCacheNeedsSeedingTorrent(t *testing.T) {
 	before := exports()
 	if g := start(); g.Reused || g.State != StReady || exports() != before {
 		t.Fatalf("aucun torrent ne seede le dossier : hachage normal (repris %v, %s)", g.Reused, g.State)
+	}
+}
+
+func TestLotNeverReuses(t *testing.T) {
+	parent, dir := release(t)
+	m, fc, _ := renamedManager(t, dir, parent, newFakeSite(t))
+	j, err := m.StartCtx(context.Background(), source.Local{}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait(t, func() bool { g, _ := m.Get(j.ID); return g.State == StReady || g.State == StError })
+	if g, _ := m.Get(j.ID); g.State != StReady || g.Reused || g.Reusing || g.TorrentFiles != 0 || fc.exports != 0 {
+		t.Fatalf("le Lot hache toujours : état %s, erreur %q, repris %v, %d exports", g.State, g.Error, g.Reused, fc.exports)
+	}
+	startReused(t, m, dir)
+	if fc.exports != 1 {
+		t.Fatalf("Publier reprend toujours : %d exports", fc.exports)
 	}
 }

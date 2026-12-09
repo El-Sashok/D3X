@@ -15,7 +15,6 @@ import (
 	"github.com/V3x0rV3x/D3X/internal/mediainfo"
 	"github.com/V3x0rV3x/D3X/internal/musicbrainz"
 	"github.com/V3x0rV3x/D3X/internal/publish"
-	"github.com/V3x0rV3x/D3X/internal/source"
 	"github.com/V3x0rV3x/D3X/internal/v3x"
 )
 
@@ -63,59 +62,9 @@ func (e *Engine) waitJob(l *lot, id string, done func(*publish.Job) bool, hard b
 	}
 }
 
-const goneNoRepublish = " : jamais republiée par un lot, « Revoir » si la raison ne s'applique plus"
-
-// reuseNote : la simulation ne hache rien, mais le vrai lot reprend le .torrent
-// d'un torrent de tes clients qui seede le dossier (seeds), et le doublon se
-// revérifie alors avec ses empreintes.
-func reuseNote(seeds bool) string {
-	if !seeds {
-		return ""
-	}
-	return " · le vrai lot revérifiera le doublon avec le .torrent repris de ton client"
-}
-
-// folderBusy range la release dont un torrent de tes clients, en cours, seede le
-// dossier. Une fiche gardée (kept) va en « error » : « Réessayer » la rend au lot
-// avec sa fiche et son nom ; sinon « à vérifier », que le lot suivant reprend.
-func (e *Engine) folderBusy(src source.Source, en *Entry, busy string, kept bool) {
-	if kept {
-		e.decide(src, en, "error", busy+", puis réessaie", "")
-		return
-	}
-	e.decide(src, en, "review", busy+", puis relance le lot", "")
-}
-
-// settleDup relit le doublon du job prêt : le .torrent repris d'un client n'a
-// pas les empreintes du dossier, et publish refait la recherche avec les siennes
-// (Duplicate, RedoGone, DupError). Un job dont la recherche n'a pas été refaite
-// (DupRedone) n'a rien à relire, et une fiche retirée de la première recherche
-// n'est pas reprise ici. Faux : la release est rangée, le job annulé.
-func (e *Engine) settleDup(l *lot, en *Entry, j *publish.Job, cancel func()) bool {
-	if !j.DupRedone {
-		return true
-	}
-	switch {
-	case j.DupError != "":
-		cancel()
-		e.decide(l.src, en, "error", dupCheckFailed(j.DupError), "")
-	case j.Duplicate != nil:
-		cancel()
-		e.decide(l.src, en, "duplicate", dupText(j.Duplicate), j.Duplicate.ID)
-	case j.RedoGone != nil:
-		cancel()
-		e.decide(l.src, en, "review", goneText(j.RedoGone)+goneNoRepublish, "")
-	default:
-		return true
-	}
-	return false
-}
-
 // waitReady attend la fin du hachage. Faux : le lot s'est arrêté (job
-// annulé, release laissée dans son état) ou le .torrent a échoué (erreur, ou
-// « à vérifier » quand un torrent de tes clients qui seede le dossier est en cours,
-// voir folderBusy ; kept : la release a sa fiche gardée).
-func (e *Engine) waitReady(l *lot, en *Entry, j *publish.Job, cancel func(), kept bool) (*publish.Job, bool) {
+// annulé, release laissée dans son état) ou le .torrent a échoué (erreur).
+func (e *Engine) waitReady(l *lot, en *Entry, j *publish.Job, cancel func()) (*publish.Job, bool) {
 	j2, err := e.waitJob(l, j.ID, func(x *publish.Job) bool { return x.State != publish.StHashing }, false)
 	if err == ErrStopped {
 		cancel()
@@ -126,14 +75,8 @@ func (e *Engine) waitReady(l *lot, en *Entry, j *publish.Job, cancel func(), kep
 		msg := "le .torrent n'a pas pu être fabriqué"
 		if err != nil {
 			msg = err.Error()
-		} else {
-			if j2.Error != "" {
-				msg = j2.Error
-			}
-			if j2.FolderBusy {
-				e.folderBusy(l.src, en, msg, kept)
-				return nil, false
-			}
+		} else if j2.Error != "" {
+			msg = j2.Error
 		}
 		e.decide(l.src, en, "error", msg, "")
 		return nil, false
@@ -261,7 +204,7 @@ func (e *Engine) process(l *lot, en *Entry) {
 	}
 	if j.Gone != nil {
 		cancel()
-		e.decide(src, en, "review", goneText(j.Gone)+goneNoRepublish, "")
+		e.decide(src, en, "review", goneText(j.Gone)+" : jamais republiée par un lot, « Revoir » si la raison ne s'applique plus", "")
 		return
 	}
 
@@ -311,9 +254,7 @@ func (e *Engine) process(l *lot, en *Entry) {
 			mbw = &mbWork{why: why}
 		}
 	}
-	var lastRef *string
 	ficheOf := func(ref *string) (*Fiche, error) {
-		lastRef = ref
 		in := FicheInput{ReleaseName: name, MediaInfo: mi, TmdbRef: ref}
 		if mbw != nil && mbw.mb != nil {
 			u := mbURL(mbw.mb.ID)
@@ -471,47 +412,14 @@ func (e *Engine) process(l *lot, en *Entry) {
 	}
 	summary := strings.Join(parts, " · ")
 	if o.Sim {
-		var seeds bool
-		var busy string
-		if j.ReuseOn {
-			seeds, busy = e.deps.PubReuseSeeded(ctx, j.ID)
-		}
 		cancel() // le hachage s'arrête ; fini, le .torrent reste en cache pour le vrai lot
-		if busy != "" {
-			e.folderBusy(src, en, busy, false)
-			return
-		}
-		e.decide(src, en, "simulated", "serait publiée : "+summary+reuseNote(seeds), "")
+		e.decide(src, en, "simulated", "serait publiée : "+summary, "")
 		return
 	}
 
-	j, ok := e.waitReady(l, en, j, cancel, false)
-	if !ok || !e.settleDup(l, en, j, cancel) {
+	j, ok := e.waitReady(l, en, j, cancel)
+	if !ok {
 		return
-	}
-	// Le .torrent repris d'un client n'a pas forcément les fichiers du dossier :
-	// la fiche en dit la taille et le nombre, elle est refaite avec les siens.
-	if size, files := j.TorrentSize(); size != j.Total || files != len(j.Files) {
-		if f, err = ficheOf(lastRef); err != nil {
-			cancel()
-			e.decide(src, en, "error", err.Error(), "")
-			return
-		}
-	}
-	// Le .torrent repris d'un client n'a pas forcément la taille du dossier : le
-	// REPACK se cherche aussi à la sienne.
-	if size, _ := j.TorrentSize(); size != j.Total {
-		redo, err = e.deps.Redo(ctx, name, size, tmdbRef, catSlug)
-		if err != nil {
-			cancel()
-			e.decide(src, en, "error", "recherche des REPACK sur V3X impossible : "+err.Error(), "")
-			return
-		}
-		if redo != "" {
-			cancel()
-			e.decide(src, en, "review", "un REPACK de cette release est déjà sur V3X : « "+redo+" »", "")
-			return
-		}
 	}
 	ownNfo := ""
 	if o.KeepNfo {
@@ -620,15 +528,7 @@ func (e *Engine) processReady(l *lot, en *Entry) {
 		return
 	}
 	if r.Options.Sim {
-		seeds, busy, err := e.deps.PubReuseSeededAt(l.site, src, en.Path)
-		switch {
-		case err != nil:
-			e.decide(src, en, "error", err.Error(), "")
-		case busy != "":
-			e.folderBusy(src, en, busy, true)
-		default:
-			e.set(func(*Run) { en.Detail = "serait publiée avec ta fiche : " + summary + reuseNote(seeds) })
-		}
+		e.set(func(*Run) { en.Detail = "serait publiée avec ta fiche : " + summary })
 		return
 	}
 	j, err := e.deps.PubStart(l.site, src, en.Path)
@@ -652,8 +552,8 @@ func (e *Engine) processReady(l *lot, en *Entry) {
 		e.decide(src, en, "duplicate", dupText(j.Duplicate), j.Duplicate.ID)
 		return
 	}
-	j, ok = e.waitReady(l, en, j, cancel, true)
-	if !ok || !e.settleDup(l, en, j, cancel) {
+	j, ok = e.waitReady(l, en, j, cancel)
+	if !ok {
 		return
 	}
 	if e.publishWith(l, en, j, p.Fields, summary) {
@@ -742,8 +642,6 @@ func (e *Engine) noteLinks(l *lot, en *Entry) {
 				add = " · " + j.LinksNote + ", seed sur les fichiers d'origine"
 			case j.SeedVia == "links":
 				add = " · liens dans « " + j.LinksDir + " »"
-			case j.SeedVia == "copy" && j.PlaceNote != "":
-				add = " · " + j.PlaceNote
 			}
 			if add != "" {
 				e.set(func(*Run) { en.Detail += add })

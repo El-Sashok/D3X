@@ -41,12 +41,6 @@ type Deps interface {
 	// est illisible (toute autre).
 	PubDuplicate(ctx context.Context, src source.Source, path string) (*v3x.Match, error)
 	PubGet(id string) (*publish.Job, bool)
-	// PubReuseSeeded : un torrent de tes clients seede-t-il le dossier, et l'un d'eux
-	// est-il en cours (busy, la raison) ? Sans rien exporter ni relire.
-	PubReuseSeeded(ctx context.Context, id string) (seeds bool, busy string)
-	// PubReuseSeededAt : comme PubReuseSeeded pour le dossier path, sans publication ;
-	// erreur si la liste de ses fichiers est illisible.
-	PubReuseSeededAt(ctx context.Context, src source.Source, path string) (seeds bool, busy string, err error)
 	PubCancel(id string)
 	PubPublish(ctx context.Context, id string, fields map[string]string) error
 	// PubSetLinks : la publication partira par liens (dossier de liens du

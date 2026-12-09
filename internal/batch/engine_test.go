@@ -36,15 +36,12 @@ type fakeDeps struct {
 	pubStart   func(path string) (*publish.Job, error)
 	pubDup     func(path string) (*v3x.Match, error)
 	pubGet     func(id string) (*publish.Job, bool)
-	pubReuse   func(id string) (bool, string)
-	pubReuseAt func(path string) (bool, string, error)
 	pubPublish func(id string, fields map[string]string) error
 	context    func() (*Context, error)
 	fiche      func(jobID string, in FicheInput) (*Fiche, error)
 	tmdb       func(q string) ([]Work, error)
 	tmdbCtx    func(ctx context.Context, q string) ([]Work, error) // à la place de tmdb, avec le contexte du lot
 	redo       func(name string) (string, error)
-	redoSizes  []int64 // les tailles demandées à Redo
 	requests   func(name string) (json.RawMessage, error)
 	mb         func(jobID string) (*musicbrainz.Result, error)
 	prepared   func(key string) (*Prepared, bool)
@@ -119,18 +116,6 @@ func (d *fakeDeps) PubGet(id string) (*publish.Job, bool) {
 	}
 	return d.pubGet(id)
 }
-func (d *fakeDeps) PubReuseSeeded(_ context.Context, id string) (bool, string) {
-	if d.pubReuse == nil {
-		return false, ""
-	}
-	return d.pubReuse(id)
-}
-func (d *fakeDeps) PubReuseSeededAt(_ context.Context, _ source.Source, path string) (bool, string, error) {
-	if d.pubReuseAt == nil {
-		return false, "", nil
-	}
-	return d.pubReuseAt(path)
-}
 func (d *fakeDeps) PubCancel(id string) {
 	d.mu.Lock()
 	d.cancelled = append(d.cancelled, id)
@@ -191,11 +176,8 @@ func (d *fakeDeps) TMDBSearch(ctx context.Context, q string) ([]Work, error) {
 	}
 	return res, err
 }
-func (d *fakeDeps) Redo(ctx context.Context, name string, size int64, _, _ string) (string, error) {
+func (d *fakeDeps) Redo(ctx context.Context, name string, _ int64, _, _ string) (string, error) {
 	d.sawCtx(ctx, "Redo")
-	d.mu.Lock()
-	d.redoSizes = append(d.redoSizes, size)
-	d.mu.Unlock()
 	if d.redo == nil {
 		return "", nil
 	}
