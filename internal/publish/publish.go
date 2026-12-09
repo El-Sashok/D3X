@@ -75,10 +75,17 @@ type Job struct {
 	Hashed    int64      `json:"hashed"`
 	FromCache bool       `json:"fromCache"`
 	// Reused : les empreintes viennent du torrent du client, rien n'a été haché.
-	Reused    bool   `json:"reused,omitempty"`
-	InfoHash  string `json:"infoHash,omitempty"`
-	Error     string `json:"error,omitempty"`
-	ErrorBody string `json:"errorBody,omitempty"`
+	Reused bool `json:"reused,omitempty"`
+	// Reusing : la reprise est en cours. ReuseClient : le client où le .torrent
+	// a été trouvé (vide tant qu'aucun ne l'est). ReuseDone sur ReuseTotal :
+	// les morceaux relus sur la source, sur ceux à relire.
+	Reusing     bool   `json:"reusing,omitempty"`
+	ReuseClient string `json:"reuseClient,omitempty"`
+	ReuseDone   int    `json:"reuseDone,omitempty"`
+	ReuseTotal  int    `json:"reuseTotal,omitempty"`
+	InfoHash    string `json:"infoHash,omitempty"`
+	Error       string `json:"error,omitempty"`
+	ErrorBody   string `json:"errorBody,omitempty"`
 	// DupError : la recherche de doublon sur V3X n'a pas répondu (la raison) ;
 	// Duplicate et Gone ne disent alors rien. Publier passe outre (le site
 	// refuse un doublon à l'envoi) ; le Lot ne range pas la release sans savoir.
@@ -299,17 +306,34 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 	)
 	reused := false
 	if j.reuseEnv != nil {
-		rctx, rcancel := context.WithTimeout(ctx, 20*time.Second)
-		var pl int64
-		raw, pl, reused = reuseFromClients(rctx, j.reuseEnv, j.src, j.plan, "D3X "+m.version)
-		rcancel()
-		if ctx.Err() != nil {
-			return
-		}
-		if reused {
+		if raw, reused = j.plan.ReuseGet(); reused {
+			if t, perr := torrent.Parse(raw); perr == nil {
+				m.mu.Lock()
+				j.PieceLength, j.Reused = t.PieceLength, true
+				m.mu.Unlock()
+			}
+		} else {
 			m.mu.Lock()
-			j.PieceLength, j.Reused = pl, true
+			j.Reusing = true
 			m.mu.Unlock()
+			var pl int64
+			raw, pl, reused = reuseFromClients(ctx, j.reuseEnv, j.src, j.plan, "D3X "+m.version, func(client string, done, total int) {
+				m.mu.Lock()
+				j.ReuseClient, j.ReuseDone, j.ReuseTotal = client, done, total
+				m.mu.Unlock()
+			})
+			if ctx.Err() != nil {
+				return
+			}
+			m.mu.Lock()
+			j.Reusing = false
+			if reused {
+				j.PieceLength, j.Reused = pl, true
+			}
+			m.mu.Unlock()
+			if reused {
+				j.plan.ReusePut(raw)
+			}
 		}
 	}
 	if !reused {

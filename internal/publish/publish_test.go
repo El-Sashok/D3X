@@ -41,6 +41,8 @@ type fakeClient struct {
 	// listing : ce que le client voit de son disque (dossier → chemins
 	// complets de son contenu) ; un dossier absent ne se liste pas (404).
 	listing map[string][]string
+	// exports : les .torrent que le client a rendus.
+	exports int
 }
 
 type fakeEnt struct {
@@ -80,6 +82,7 @@ func newFakeClient(t *testing.T) *fakeClient {
 			}
 			json.NewEncoder(w).Encode(out)
 		case "/api/v2/torrents/export":
+			f.exports++
 			e := f.list[strings.ToLower(r.Form.Get("hash"))]
 			if e == nil || len(e.raw) == 0 {
 				w.WriteHeader(http.StatusNotFound)

@@ -433,6 +433,22 @@ func (p *Plan) cacheKey() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// ReuseGet et ReusePut gardent le .torrent repris d'un client, sous une clé
+// sans taille de morceau (celle du client diffère souvent de celle du plan) et
+// marquée pour ne jamais croiser celle des .torrent hachés.
+func (p *Plan) ReuseGet() ([]byte, bool) { return cacheGet(p.reuseKey(), p) }
+
+func (p *Plan) ReusePut(raw []byte) { cachePut(p.reuseKey(), raw) }
+
+func (p *Plan) reuseKey() string {
+	h := sha256.New()
+	fmt.Fprintf(h, "reuse\n%s\n%s\n", p.Root, Source)
+	for _, f := range p.Files {
+		fmt.Fprintf(h, "%s\x00%d\x00%d\n", f.Rel, f.Size, f.ModTime.UnixNano())
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func cacheDir() (string, error) {
 	d, err := config.Dir()
 	if err != nil {
