@@ -193,10 +193,10 @@ func TestReusable(t *testing.T) {
 	}{
 		{"identique", fakeTorrent(t, p, 1<<15), ""},
 		{"autre ordre", fakeTorrent(t, with(func(q *maketorrent.Plan) { q.Files[0], q.Files[1] = q.Files[1], q.Files[0] }), 1<<15), ""},
-		{"nom différent", fakeTorrent(t, with(func(q *maketorrent.Plan) { q.Name = "Autre.Nom" }), 1<<15), "contenu différent"},
-		{"bourrage", pad, "contenu différent"},
-		{"taille différente", fakeTorrent(t, with(func(q *maketorrent.Plan) { q.Files[0].Size++; q.Total++ }), 1<<15), "contenu différent"},
-		{"un fichier de moins", fakeTorrent(t, with(func(q *maketorrent.Plan) { q.Files = q.Files[:1]; q.Total = q.Files[0].Size }), 1<<15), "contenu différent"},
+		{"nom différent", fakeTorrent(t, with(func(q *maketorrent.Plan) { q.Name = "Autre.Nom" }), 1<<15), ""},
+		{"bourrage", pad, "fichiers de bourrage"},
+		{"taille différente", fakeTorrent(t, with(func(q *maketorrent.Plan) { q.Files[0].Size++; q.Total++ }), 1<<15), "1 fichiers du .torrent sans équivalent dans ton dossier"},
+		{"un fichier de moins", fakeTorrent(t, with(func(q *maketorrent.Plan) { q.Files = q.Files[:1]; q.Total = q.Files[0].Size }), 1<<15), "fichier en plus qui n'est pas une annexe : Ma.Release.2024.1080p-D3X.mkv"},
 		{"pièces trop petites", fakeTorrent(t, p, maketorrent.MinPieceLength/2), "pièces de 16384 octets"},
 		{"pièces trop grosses", fakeTorrent(t, p, maketorrent.MaxPieceLength*2), "pièces de 33554432 octets"},
 	} {
@@ -205,12 +205,12 @@ func TestReusable(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			files, why := reusable(p, tt)
+			files, _, why := reusable(p, tt)
 			if why != c.why || (why == "") != (files != nil) {
 				t.Fatalf("raison %q, fichiers %v, attendu %q", why, files, c.why)
 			}
 			for i, f := range files {
-				if tt.Files[i].Path != p.Name+"/"+f.Rel {
+				if tt.Files[i].Size != f.Size {
 					t.Fatalf("fichier %d hors de l'ordre du .torrent : %s", i, f.Rel)
 				}
 			}
@@ -415,5 +415,156 @@ func TestReuseSlowDiskNotCut(t *testing.T) {
 	}
 	if time.Since(start) <= reuseClientTimeout {
 		t.Fatal("la source n'était pas plus lente que le délai : le test ne prouve rien")
+	}
+}
+
+// mkRelease écrit un dossier de release dans parent, fichiers rel -> contenu.
+func mkRelease(t *testing.T, parent, name string, files map[string][]byte) string {
+	t.Helper()
+	dir := filepath.Join(parent, name)
+	for rel, data := range files {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func randBytes(seed int64, n int) []byte {
+	b := make([]byte, n)
+	rand.New(rand.NewSource(seed)).Read(b)
+	return b
+}
+
+func isolate(t *testing.T) string {
+	t.Helper()
+	tmp := t.TempDir()
+	t.Setenv("AppData", tmp)
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("HOME", tmp)
+	return filepath.Join(tmp, "Releases")
+}
+
+// reuseRun : le client garde le .torrent de clientDir, on reprend pour localDir.
+func reuseRun(t *testing.T, clientDir, localDir string) (raw []byte, local *maketorrent.Plan, ok bool) {
+	t.Helper()
+	cp := scan(t, clientDir)
+	local = scan(t, localDir)
+	c := clientOf(t, cp, clientTorrent(t, cp), nil)
+	raw, _, ok = reuseFromClients(context.Background(), envOfClient(c), source.Local{}, local, "test", noProgress)
+	return raw, local, ok
+}
+
+func TestReuseRenamedRoot(t *testing.T) {
+	parent := isolate(t)
+	files := map[string][]byte{"Fictive.Show.S01E01.mkv": randBytes(1, 1<<20), "Fictive.Show.S01E02.mkv": randBytes(2, 1<<20+7)}
+	cd := mkRelease(t, parent, "Fictive.Show.2011.S01.1080p-D3X", files)
+	ld := mkRelease(t, parent+"/local", "Fictive.Show.S01.1080p-D3X", files)
+	raw, local, ok := reuseRun(t, cd, ld)
+	if !ok {
+		t.Fatal("même contenu sous un autre nom de dossier : reprise refusée")
+	}
+	tt, err := torrent.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tt.Name != "Fictive.Show.2011.S01.1080p-D3X" {
+		t.Fatalf("le .torrent doit garder le nom du client : %q", tt.Name)
+	}
+	name, skipped := reuseDiff(raw, local)
+	if name != tt.Name || len(skipped) != 0 {
+		t.Fatalf("nom %q, ignorés %v", name, skipped)
+	}
+}
+
+func TestReuseRenamedFiles(t *testing.T) {
+	parent := isolate(t)
+	a, b := randBytes(1, 1<<20), randBytes(2, 1<<20+7)
+	cd := mkRelease(t, parent, "Fictive.Show.S01.1080p-D3X", map[string][]byte{"Fictive.Show.S01E01.mkv": a, "Fictive.Show.S01E02.mkv": b})
+	ld := mkRelease(t, parent+"/local", "Fictive.Show.S01.1080p-D3X", map[string][]byte{"Ep1.mkv": a, "Sub/Ep2.mkv": b})
+	raw, local, ok := reuseRun(t, cd, ld)
+	if !ok {
+		t.Fatal("fichiers renommés de tailles distinctes : reprise refusée")
+	}
+	tt, err := torrent.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, f := range tt.Files {
+		got[f.Path] = f.Size
+	}
+	want := map[string]int64{tt.Name + "/Fictive.Show.S01E01.mkv": int64(len(a)), tt.Name + "/Fictive.Show.S01E02.mkv": int64(len(b))}
+	if len(got) != 2 || got[tt.Name+"/Fictive.Show.S01E01.mkv"] != want[tt.Name+"/Fictive.Show.S01E01.mkv"] || got[tt.Name+"/Fictive.Show.S01E02.mkv"] != want[tt.Name+"/Fictive.Show.S01E02.mkv"] {
+		t.Fatalf("chemins du client attendus, reçu %v", got)
+	}
+	if name, skipped := reuseDiff(raw, local); name != "" || len(skipped) != 0 {
+		t.Fatalf("nom %q, ignorés %v", name, skipped)
+	}
+}
+
+func TestReuseExtraAnnexIgnored(t *testing.T) {
+	parent := isolate(t)
+	files := map[string][]byte{"Fictive.Show.S01E01.mkv": randBytes(1, 1<<20), "Fictive.Show.S01E02.mkv": randBytes(2, 1<<20+7)}
+	cd := mkRelease(t, parent, "Fictive.Show.2011.S01.1080p-D3X", files)
+	withNfo := map[string][]byte{"Fictive.Show.S01E01.mkv": files["Fictive.Show.S01E01.mkv"], "Fictive.Show.S01E02.mkv": files["Fictive.Show.S01E02.mkv"], "Fictive.Show.S01.nfo": []byte("fait main")}
+	ld := mkRelease(t, parent+"/local", "Fictive.Show.S01.1080p-D3X", withNfo)
+	raw, local, ok := reuseRun(t, cd, ld)
+	if !ok {
+		t.Fatal("un .nfo en plus : reprise refusée")
+	}
+	tt, err := torrent.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tt.Files) != 2 {
+		t.Fatalf("le .nfo ne doit pas être dans le .torrent : %+v", tt.Files)
+	}
+	_, skipped := reuseDiff(raw, local)
+	if len(skipped) != 1 || skipped[0] != "Fictive.Show.S01.nfo" {
+		t.Fatalf("ignorés %v", skipped)
+	}
+}
+
+func TestReuseExtraBigFileRefused(t *testing.T) {
+	parent := isolate(t)
+	files := map[string][]byte{"Fictive.Show.S01E01.mkv": randBytes(1, 1<<20)}
+	cd := mkRelease(t, parent, "Fictive.Show.S01.1080p-D3X", files)
+	ld := mkRelease(t, parent+"/local", "Fictive.Show.S01.1080p-D3X", map[string][]byte{"Fictive.Show.S01E01.mkv": files["Fictive.Show.S01E01.mkv"], "Fictive.Show.S01E02.mkv": randBytes(2, 1<<20)})
+	if _, _, ok := reuseRun(t, cd, ld); ok {
+		t.Fatal("un .mkv en plus : pas de reprise")
+	}
+}
+
+func TestReuseSameSizeSwapped(t *testing.T) {
+	parent := isolate(t)
+	x, y := randBytes(1, 3<<20), randBytes(2, 3<<20)
+	cd := mkRelease(t, parent, "Fictive.Show.S01.1080p-D3X", map[string][]byte{"Fictive.Show.S01E01.mkv": x, "Fictive.Show.S01E02.mkv": y})
+	ld := mkRelease(t, parent+"/local", "Fictive.Show.S01.1080p-D3X", map[string][]byte{"Fictive.Show.S01E01.mkv": y, "Fictive.Show.S01E02.mkv": x})
+	raw, _, ok := reuseRun(t, cd, ld)
+	if !ok {
+		return
+	}
+	tt, err := torrent.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swap := map[string]string{tt.Name + "/Fictive.Show.S01E01.mkv": "Fictive.Show.S01E02.mkv", tt.Name + "/Fictive.Show.S01E02.mkv": "Fictive.Show.S01E01.mkv"}
+	for _, f := range tt.Files {
+		full := filepath.Join(ld, swap[f.Path])
+		n, err := tt.VerifyFile(f, 1000, func(off, size int64) ([]byte, error) {
+			b, err := os.ReadFile(full)
+			if err != nil {
+				return nil, err
+			}
+			return b[off : off+size], nil
+		})
+		if err != nil || n <= 0 {
+			t.Fatalf("%s : données fausses (n=%d, err=%v)", f.Path, n, err)
+		}
 	}
 }

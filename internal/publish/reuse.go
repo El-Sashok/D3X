@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/V3x0rV3x/D3X/internal/crossseed"
@@ -18,35 +19,107 @@ import (
 // pas bornée, seule l'annulation du job l'arrête.
 var reuseClientTimeout = 20 * time.Second
 
-// reusable dit si le .torrent t décrit exactement le plan p : mêmes chemins
-// et tailles, sans bourrage, morceaux de taille raisonnable. Les empreintes
-// suivent l'ordre des fichiers du .torrent, qui peut différer du tri du plan :
-// files est la liste du plan dans cet ordre. Sinon, why dit l'écart.
-func reusable(p *maketorrent.Plan, t *torrent.Torrent) (files []maketorrent.Entry, why string) {
-	if t.ContentHash != p.ContentHash {
-		return nil, "contenu différent"
+// planFile : le chemin qu'un fichier du plan aurait dans le .torrent.
+func planFile(p *maketorrent.Plan, f maketorrent.Entry) string {
+	if p.Single {
+		return p.Name
+	}
+	return p.Name + "/" + f.Rel
+}
+
+// sideTotal : la taille des annexes du plan, plafonnée à crossseed.SideFilesMax.
+func sideTotal(p *maketorrent.Plan) int64 {
+	var n int64
+	for _, f := range p.Files {
+		if crossseed.IsSideFile(f.Rel) {
+			n += f.Size
+		}
+	}
+	return min(n, crossseed.SideFilesMax)
+}
+
+// reusable apparie les fichiers du .torrent t à ceux du plan p, sans exiger les
+// mêmes noms : files est la liste des fichiers locaux dans l'ordre de t, et
+// extra les fichiers du plan laissés hors du .torrent (des annexes). Sans
+// bourrage, avec des morceaux de taille raisonnable. Sinon, why dit l'écart.
+func reusable(p *maketorrent.Plan, t *torrent.Torrent) (files []maketorrent.Entry, extra []maketorrent.Entry, why string) {
+	if t.FileCount != len(t.Files) {
+		return nil, nil, "fichiers de bourrage"
 	}
 	pl := t.PieceLength
-	if pl < maketorrent.MinPieceLength || pl > maketorrent.MaxPieceLength || pl&(pl-1) != 0 || int64(len(t.Pieces)) != 20*((p.Total+pl-1)/pl) {
-		return nil, fmt.Sprintf("pièces de %d octets", pl)
+	if pl < maketorrent.MinPieceLength || pl > maketorrent.MaxPieceLength || pl&(pl-1) != 0 || int64(len(t.Pieces)) != 20*((t.Total+pl-1)/pl) {
+		return nil, nil, fmt.Sprintf("pièces de %d octets", pl)
 	}
-	byPath := make(map[string]maketorrent.Entry, len(p.Files))
-	for _, f := range p.Files {
-		key := p.Name
-		if !p.Single {
-			key = p.Name + "/" + f.Rel
+	local := make([]torrent.File, len(p.Files))
+	byPath := make(map[string]int, len(p.Files))
+	for i, f := range p.Files {
+		local[i] = torrent.File{Path: planFile(p, f), Size: f.Size, Index: i}
+		byPath[local[i].Path] = i
+	}
+	pairs, missing := crossseed.PairSubset(t.Files, local)
+	if len(missing) > 0 {
+		return nil, nil, fmt.Sprintf("%d fichiers du .torrent sans équivalent dans ton dossier", len(missing))
+	}
+	used := make([]bool, len(p.Files))
+	files = make([]maketorrent.Entry, len(pairs))
+	for i, r := range pairs {
+		li := byPath[r.To]
+		used[li] = true
+		files[i] = p.Files[li]
+	}
+	var side int64
+	for i, f := range p.Files {
+		if used[i] {
+			continue
 		}
-		byPath[key] = f
-	}
-	files = make([]maketorrent.Entry, len(t.Files))
-	for i, f := range t.Files {
-		e, ok := byPath[f.Path]
-		if !ok {
-			return nil, "contenu différent"
+		if !crossseed.IsSideFile(f.Rel) {
+			return nil, nil, "fichier en plus qui n'est pas une annexe : " + f.Rel
 		}
-		files[i] = e
+		side += f.Size
+		extra = append(extra, f)
 	}
-	return files, ""
+	if side > crossseed.SideFilesMax {
+		return nil, nil, "annexes en plus trop grosses"
+	}
+	return files, extra, ""
+}
+
+// reuseDiff dit ce que le .torrent repris change par rapport au plan : son nom
+// racine s'il diffère de celui de la release, et les chemins des fichiers du
+// dossier qu'il laisse de côté.
+func reuseDiff(raw []byte, p *maketorrent.Plan) (name string, skipped []string) {
+	t, err := torrent.Parse(raw)
+	if err != nil {
+		return "", nil
+	}
+	if t.Name != p.Name {
+		name = t.Name
+	}
+	_, extra, why := reusable(p, t)
+	if why != "" {
+		return name, nil
+	}
+	for _, f := range extra {
+		skipped = append(skipped, f.Rel)
+	}
+	return name, skipped
+}
+
+// reusedPlan : le plan du .torrent repris, avec les noms du client et les
+// fichiers locaux appariés.
+func reusedPlan(p *maketorrent.Plan, t *torrent.Torrent, files []maketorrent.Entry) *maketorrent.Plan {
+	q := *p
+	q.Name, q.Total = t.Name, t.Total
+	q.Single = len(t.Files) == 1 && t.Files[0].Path == t.Name
+	q.Files = make([]maketorrent.Entry, len(files))
+	for i, f := range files {
+		rel := t.Name
+		if !q.Single {
+			rel = strings.TrimPrefix(t.Files[i].Path, t.Name+"/")
+		}
+		q.Files[i] = maketorrent.Entry{Rel: rel, Abs: f.Abs, Size: f.Size, ModTime: f.ModTime}
+	}
+	return &q
 }
 
 // sameData relit quelques morceaux de chaque fichier sur la source et les
@@ -87,14 +160,16 @@ func sameData(ctx context.Context, src source.Source, t *torrent.Torrent, files 
 	return true
 }
 
-// reuseFromClients cherche, dans tous les clients réglés, un torrent de même
-// nom et de même taille que le plan, où qu'il soit rangé et quel que soit son
-// avancement : les empreintes valent pour toute copie des mêmes fichiers. Le
-// premier dont le .torrent décrit exactement le plan, et dont quelques
-// morceaux de chaque fichier se retrouvent sur la source, sert à refaire le
-// .torrent avec ses empreintes. Aucune erreur n'est remontée : ok vaut faux,
-// et le journal dit pourquoi, sauf pour un job annulé. progress reçoit le nom
-// du client dont le .torrent est relu, puis les morceaux relus et leur total.
+// reuseFromClients cherche, dans tous les clients réglés, un torrent des mêmes
+// fichiers que le plan, sous le nom et les chemins qu'il a, où qu'il soit rangé
+// et quel que soit son avancement : les empreintes valent pour toute copie des
+// mêmes fichiers. Seule la taille présélectionne (le dossier peut avoir des
+// annexes en plus). Le premier dont les fichiers s'apparient à ceux du plan, et
+// dont quelques morceaux de chaque fichier se retrouvent sur la source, sert à
+// refaire le .torrent avec ses empreintes et ses noms. Aucune erreur n'est
+// remontée : ok vaut faux, et le journal dit pourquoi, sauf pour un job
+// annulé. progress reçoit le nom du client dont le .torrent est relu, puis les
+// morceaux relus et leur total.
 func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source, p *maketorrent.Plan, createdBy string, progress func(client string, done, total int)) (raw []byte, pieceLength int64, ok bool) {
 	logf := func(format string, a ...any) {
 		if !errors.Is(ctx.Err(), context.Canceled) {
@@ -107,11 +182,14 @@ func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source
 	for _, d := range down {
 		logf("liste de %s illisible : %s", d.Name, d.Error)
 	}
+	low := p.Total - sideTotal(p)
+	found := false
 	for _, l := range lists {
 		for _, e := range l.List {
-			if e.Name != p.Name || e.TotalSize != p.Total {
+			if e.TotalSize < low || e.TotalSize > p.Total {
 				continue
 			}
+			found = true
 			ectx, ecancel := context.WithTimeout(ctx, reuseClientTimeout)
 			b, err := l.Target.Client.Export(ectx, e.Hash)
 			ecancel()
@@ -124,17 +202,16 @@ func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source
 				logf(".torrent de %s illisible : %v", e.Hash, err)
 				continue
 			}
-			files, why := reusable(p, t)
+			files, _, why := reusable(p, t)
 			if files == nil {
 				logf("%s ne correspond pas : %s", e.Hash, why)
 				continue
 			}
-			if !sameData(ctx, src, t, files, func(done, total int) { progress(l.Target.Name, done, total) }) {
+			q := reusedPlan(p, t, files)
+			if !sameData(ctx, src, t, q.Files, func(done, total int) { progress(l.Target.Name, done, total) }) {
 				logf("%s : les données lues ne correspondent pas à ses empreintes", e.Hash)
 				continue
 			}
-			q := *p
-			q.Files = files
 			out, err := q.Encode(t.PieceLength, t.Pieces, createdBy)
 			if err != nil {
 				logf("encodage impossible : %v", err)
@@ -143,6 +220,9 @@ func reuseFromClients(ctx context.Context, env *crossseed.Env, src source.Source
 			logf("empreintes de %s reprises", e.Hash)
 			return out, t.PieceLength, true
 		}
+	}
+	if !found {
+		logf("aucun torrent de taille compatible dans tes clients")
 	}
 	return nil, 0, false
 }

@@ -83,9 +83,13 @@ type Job struct {
 	ReuseClient string `json:"reuseClient,omitempty"`
 	ReuseDone   int    `json:"reuseDone,omitempty"`
 	ReuseTotal  int    `json:"reuseTotal,omitempty"`
-	InfoHash    string `json:"infoHash,omitempty"`
-	Error       string `json:"error,omitempty"`
-	ErrorBody   string `json:"errorBody,omitempty"`
+	// ReuseName : le nom racine du .torrent repris, s'il diffère de la release.
+	// ReuseSkipped : les fichiers du dossier laissés hors du .torrent.
+	ReuseName    string   `json:"reuseName,omitempty"`
+	ReuseSkipped []string `json:"reuseSkipped,omitempty"`
+	InfoHash     string   `json:"infoHash,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	ErrorBody    string   `json:"errorBody,omitempty"`
 	// DupError : la recherche de doublon sur V3X n'a pas répondu (la raison) ;
 	// Duplicate et Gone ne disent alors rien. Publier passe outre (le site
 	// refuse un doublon à l'envoi) ; le Lot ne range pas la release sans savoir.
@@ -310,6 +314,7 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 			if t, perr := torrent.Parse(raw); perr == nil {
 				m.mu.Lock()
 				j.PieceLength, j.Reused = t.PieceLength, true
+				j.ReuseName, j.ReuseSkipped = reuseDiff(raw, j.plan)
 				m.mu.Unlock()
 			}
 		} else {
@@ -329,6 +334,7 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 			j.Reusing = false
 			if reused {
 				j.PieceLength, j.Reused = pl, true
+				j.ReuseName, j.ReuseSkipped = reuseDiff(raw, j.plan)
 			}
 			m.mu.Unlock()
 			if reused {

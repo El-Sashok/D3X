@@ -102,13 +102,19 @@ const (
 	libCompleteMaxPieces = 64 << 20
 )
 
+// SideFilesMax : le total d'annexes qu'on tolère de laisser de côté.
+const SideFilesMax = libCompleteMaxFiles
+
+// IsSideFile dit si ce chemin est une annexe (image, texte, sous-titre).
+func IsSideFile(p string) bool { return sideFileExt[strings.ToLower(path.Ext(p))] }
+
 // completable : les fichiers manquants ne sont que des annexes, et ce que le
 // client devra télécharger reste petit. Renvoie les octets à télécharger et
 // la vérification attendue (en fraction du total).
 func completable(t *torrent.Torrent, missing []torrent.File) (int64, float64, bool) {
 	var size int64
 	for _, f := range missing {
-		if !sideFileExt[strings.ToLower(path.Ext(f.Path))] {
+		if !IsSideFile(f.Path) {
 			return 0, 0, false
 		}
 		size += f.Size
