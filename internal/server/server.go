@@ -730,13 +730,18 @@ func (s *Server) rowDiag(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Keys []string `json:"keys"`
+		Keys     []string `json:"keys"`
+		Complete bool     `json:"complete"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&in); err != nil || len(in.Keys) == 0 {
 		fail(w, http.StatusBadRequest, errors.New("aucune release choisie"))
 		return
 	}
-	n, err := s.engine.Apply(in.Keys)
+	apply := s.engine.Apply
+	if in.Complete {
+		apply = s.engine.ApplyComplete
+	}
+	n, err := apply(in.Keys)
 	if err != nil {
 		fail(w, http.StatusConflict, err)
 		return

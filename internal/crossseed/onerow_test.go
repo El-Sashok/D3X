@@ -55,3 +55,17 @@ func TestOneRowPerFicheIdenticalWins(t *testing.T) {
 		t.Fatalf("copies de secours : %+v", rows[ident.Key].Alts)
 	}
 }
+
+func TestOneRowPerFicheKeepsAddable(t *testing.T) {
+	season := ficheRow("Serie.S01.copie", StRenamed, "renamed", 1)
+	season.CanAdd = false
+	full := ficheRow("Serie.Integrale", StSameVideo, "same_video", 1)
+	rows, order := fichePass(season, full)
+	oneRowPerFiche(order, rows, rows)
+	if len(rows) != 1 || rows[full.Key] == nil || !rows[full.Key].CanAdd {
+		t.Fatalf("lignes : %v", rows)
+	}
+	if got := rows[full.Key]; got.Copies != 2 || len(got.Alts) != 1 || got.Alts[0].Path != "/data/"+season.Key {
+		t.Fatalf("copies %d, de secours : %+v", got.Copies, got.Alts)
+	}
+}

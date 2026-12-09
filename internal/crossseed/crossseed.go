@@ -125,6 +125,8 @@ type Row struct {
 	// Refused : le dernier ajout de cette ligne « même vidéo » a été refusé pour
 	// une raison réglable (Detail) : « Réessayer ».
 	Refused bool `json:"refused,omitempty"`
+	// Complete : octets que « Compléter depuis V3X » téléchargerait (ligne « Pose impossible » éligible), 0 sinon.
+	Complete int64 `json:"completeBytes,omitempty"`
 	// Path : l'emplacement de la copie, vu par le client.
 	Path string `json:"path,omitempty"`
 	// Client : le client qui a cette copie (identifiant), et son nom.
@@ -148,6 +150,7 @@ type Row struct {
 	contentPath string
 	category    string // catégorie de la copie dans son client (modèle {cat})
 	sig         *Sig
+	completing  bool // ajout demandé en mode « Compléter depuis V3X »
 }
 
 // Torrent V3X à l'arrêt ou incomplet dans le client : la ligne reste dans
@@ -729,8 +732,8 @@ func (e *Engine) runScan(ctx context.Context) error {
 
 // oneRowPerFiche : une fiche V3X n'est proposée à l'ajout que par une ligne,
 // celle dont la pose est la plus simple (identique, puis noms différents, puis
-// même vidéo ; à égalité, la première). Les autres copies de la fiche
-// deviennent ses copies de secours.
+// même vidéo ; à égalité, la première), parmi les lignes ajoutables quand il y
+// en a. Les autres copies de la fiche deviennent ses copies de secours.
 func oneRowPerFiche(order []string, rowOf, rows map[string]*Row) {
 	rank := map[string]int{StAdd: 0, StRenamed: 1, StSameVideo: 2}
 	live := func(k string) *Row {
@@ -743,10 +746,17 @@ func oneRowPerFiche(order []string, rowOf, rows map[string]*Row) {
 		}
 		return r
 	}
+	addable := func(r *Row) bool { return r.Status == StAdd || r.CanAdd }
+	better := func(r, b *Row) bool {
+		if addable(r) != addable(b) {
+			return addable(r)
+		}
+		return rank[r.Status] < rank[b.Status]
+	}
 	best := map[string]*Row{}
 	for _, k := range order {
 		if r := live(k); r != nil {
-			if b := best[r.Match.ID]; b == nil || rank[r.Status] < rank[b.Status] {
+			if b := best[r.Match.ID]; b == nil || better(r, b) {
 				best[r.Match.ID] = r
 			}
 		}

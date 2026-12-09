@@ -1756,6 +1756,13 @@ function rowEl(r) {
     b.addEventListener("click", () => retryRow(r, b));
     box.append(b);
   }
+  if (r.status === "same_video_no" && r.completeBytes > 0) {
+    const b = el("button", "btn small", "Compléter depuis V3X (télécharge " + fmtSize(r.completeBytes) + ")");
+    b.type = "button";
+    b.title = "Pose la fiche V3X sur ta copie et télécharge ce qui manque (fichiers absents de ta copie, morceaux à cheval). Aucun fichier de ta copie n'est touché ni remplacé : un fichier de la fiche est écrit sous son propre nom. Le torrent ne démarre que si le reste est vérifié.";
+    b.addEventListener("click", () => completeRow(r, b));
+    box.append(b);
+  }
   if (r.status === "failed") {
     const rb = el("button", "btn small", "Revérifier");
     rb.title = "Relance la vérification dans ton client : la release démarre si elle atteint 100 %.";
@@ -1876,6 +1883,17 @@ async function retryRow(r, btn) {
   btn.disabled = true;
   try {
     await api("/ui/apply", { keys: [r.key] });
+    poll();
+  } catch (e) {
+    btn.disabled = false;
+    if (e.message !== "session") toast(e.message, "bad");
+  }
+}
+
+async function completeRow(r, btn) {
+  btn.disabled = true;
+  try {
+    await api("/ui/apply", { keys: [r.key], complete: true });
     poll();
   } catch (e) {
     btn.disabled = false;

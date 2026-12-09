@@ -26,6 +26,17 @@ var watchEvery = 3 * time.Second
 
 // Apply met en file les lignes choisies (seulement celles « à ajouter »).
 func (e *Engine) Apply(keys []string) (int, error) {
+	return e.apply(keys, false)
+}
+
+// ApplyComplete met en file, en mode « Compléter depuis V3X », les lignes
+// « Pose impossible » qui l'offrent (de quoi vérifier, un seeder sur la fiche).
+// Les autres sont laissées de côté.
+func (e *Engine) ApplyComplete(keys []string) (int, error) {
+	return e.apply(keys, true)
+}
+
+func (e *Engine) apply(keys []string, complete bool) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.scan.Phase == "list" || e.scan.Phase == "read" || e.scan.Phase == "match" {
@@ -43,10 +54,15 @@ func (e *Engine) Apply(keys []string) (int, error) {
 		}
 		// « Noms différents » : seulement si le client sait renommer.
 		// « Même vidéo » : si la ligne est ajoutable.
-		if st := e.statusOf(r); st != StAdd && !((st == StRenamed || st == StSameVideo) && r.CanAdd) {
+		st := e.statusOf(r)
+		if complete {
+			if st != StSameVideoNo || r.Complete <= 0 || r.Match.Seeders <= 0 {
+				continue
+			}
+		} else if st != StAdd && !((st == StRenamed || st == StSameVideo) && r.CanAdd) {
 			continue
 		}
-		r.Status, r.Refused = StQueued, false
+		r.Status, r.Refused, r.completing = StQueued, false, complete
 		e.queue = append(e.queue, k)
 		queued[k] = true
 		n++
@@ -103,6 +119,7 @@ func (e *Engine) runQueue(ctx context.Context) {
 		if cur := e.rows[k]; cur != nil {
 			cur.Status, cur.Detail = status, detail
 			cur.Refused = status == StSameVideo
+			cur.Complete, cur.completing = row.Complete, false
 			if status == StSameVideoNo {
 				cur.CanAdd = false
 			}
@@ -157,6 +174,50 @@ func (e *Engine) addOne(ctx context.Context, r *Row) (string, string) {
 	if r.Match != nil && (r.Match.Kind == "same_video" || r.Match.Kind == "same_file") {
 		return e.addSameVideo(ctx, env, *tg, r)
 	}
+	st, detail := e.addExact(ctx, env, *tg, r)
+	for _, c := range r.Alts {
+		if st != StAdd && st != StRenamed && st != StMissing {
+			break
+		}
+		ctg := env.Get(c.Client)
+		if ctg == nil {
+			continue
+		}
+		cr := r.withCopy(c)
+		cr.Alts = nil
+		if c.match != nil {
+			cr.Match = c.match
+		}
+		if s2, d2 := e.addAlt(ctx, env, *ctg, &cr); s2 != "" {
+			st, detail = s2, d2
+		}
+	}
+	return st, detail
+}
+
+// addAlt : l'ajout d'une copie de secours d'une ligne « identique », avec la
+// stratégie de son propre rapprochement. Un refus réglable rend "" : la
+// copie suivante peut être essayée.
+func (e *Engine) addAlt(ctx context.Context, env *Env, tg Target, r *Row) (string, string) {
+	switch r.Match.Kind {
+	case "same_video", "same_file":
+		if st, d := e.addSameVideo(ctx, env, tg, r); st != StSameVideo && st != StSameVideoNo {
+			return st, d
+		}
+	case "renamed":
+		if st, d := e.addRenamed(ctx, env, tg, r); st != StRenamed {
+			return st, d
+		}
+	default:
+		if st, d := e.addExact(ctx, env, tg, r); st != StAdd && st != StRenamed && st != StMissing {
+			return st, d
+		}
+	}
+	return "", ""
+}
+
+// addExact : l'ajout d'une copie identique à la fiche V3X.
+func (e *Engine) addExact(ctx context.Context, env *Env, tg Target, r *Row) (string, string) {
 	m := r.Match
 	raw, err := env.V3X.DownloadTorrent(ctx, &v3x.Retry{}, m.ID)
 	if err != nil {
@@ -180,7 +241,7 @@ func (e *Engine) addOne(ctx context.Context, r *Row) (string, string) {
 	if !ok {
 		// Ta copie a été renommée dans le client : mêmes fichiers, autres
 		// noms sur le disque.
-		return e.addRenamed(ctx, env, *tg, r)
+		return e.addRenamed(ctx, env, tg, r)
 	}
 	// Ta copie a disparu du disque (supprimée, déplacée par un outil de
 	// médiathèque) alors que le client la croit complète : la vérification
@@ -188,7 +249,7 @@ func (e *Engine) addOne(ctx context.Context, r *Row) (string, string) {
 	if exists, supported, err := tg.Client.Lookup(ctx, r.contentPath); err == nil && supported && !exists {
 		return StMissing, missingDetail
 	}
-	if hash, err := e.AddAndVerify(ctx, *tg, WithCategory(env.Cfg, r.category), r.Key, m.ID, raw, save); err != nil {
+	if hash, err := e.AddAndVerify(ctx, tg, WithCategory(env.Cfg, r.category), r.Key, m.ID, raw, save); err != nil {
 		switch {
 		case errors.Is(err, ErrInClient):
 			return StInClient, ""
@@ -203,6 +264,9 @@ func (e *Engine) addOne(ctx context.Context, r *Row) (string, string) {
 // againStatus : le statut d'une ligne ajoutable à qui rien n'est arrivé (file
 // arrêtée, client injoignable) : elle retourne dans son onglet.
 func againStatus(r *Row) string {
+	if r.completing {
+		return StSameVideoNo
+	}
 	if r.Match != nil {
 		switch r.Match.Kind {
 		case "renamed":

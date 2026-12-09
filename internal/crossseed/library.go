@@ -113,7 +113,22 @@ func completable(t *torrent.Torrent, missing []torrent.File) (int64, float64, bo
 		}
 		size += f.Size
 	}
-	if size > libCompleteMaxFiles || t.PieceLength <= 0 || t.Total <= 0 {
+	if size > libCompleteMaxFiles {
+		return 0, 0, false
+	}
+	bytes, minP, ok := toDownload(t, missing)
+	if !ok || bytes > libCompleteMaxPieces {
+		return 0, 0, false
+	}
+	return bytes, minP, true
+}
+
+// toDownload : les octets que le client devra télécharger pour les fichiers
+// manquants (leurs morceaux, entiers même à cheval sur un fichier présent),
+// sans plafond, et la vérification attendue. Faux quand tout serait à
+// télécharger.
+func toDownload(t *torrent.Torrent, missing []torrent.File) (int64, float64, bool) {
+	if t.PieceLength <= 0 || t.Total <= 0 {
 		return 0, 0, false
 	}
 	pieces := map[int64]bool{}
@@ -129,7 +144,7 @@ func completable(t *torrent.Torrent, missing []torrent.File) (int64, float64, bo
 	for i := range pieces {
 		bytes += min(t.PieceLength, t.Total-i*t.PieceLength)
 	}
-	if bytes > libCompleteMaxPieces || bytes >= t.Total {
+	if bytes >= t.Total {
 		return 0, 0, false
 	}
 	return bytes, 1 - float64(bytes)/float64(t.Total), true
