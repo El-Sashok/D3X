@@ -13,8 +13,9 @@ import (
 )
 
 // Rename : un fichier d'un torrent, son chemin d'origine (From, celui du
-// .torrent) et le chemin voulu dans le client (To). Index : son rang dans le
-// .torrent. Une liste de renommages peut contenir des fichiers inchangés
+// .torrent) et le chemin voulu dans le client (To). Index : son index dans le
+// client, que seul Deluge utilise (les autres renomment par chemin). Une liste
+// de renommages peut contenir des fichiers inchangés
 // (From == To) : certains clients en ont besoin pour renommer un dossier.
 type Rename struct {
 	Index int

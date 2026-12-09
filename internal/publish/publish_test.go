@@ -46,6 +46,7 @@ type fakeClient struct {
 	// names : les noms de fichiers que le client donne à chaque torrent
 	// ajouté ; renames : les renommages demandés (ancien -> nouveau).
 	names   map[string][]string
+	sizes   map[string][]int64
 	renames []string
 }
 
@@ -109,8 +110,13 @@ func newFakeClient(t *testing.T) *fakeClient {
 				f.names = map[string][]string{}
 			}
 			f.names[h] = nil
+			if f.sizes == nil {
+				f.sizes = map[string][]int64{}
+			}
+			f.sizes[h] = nil
 			for _, x := range p.Files {
 				f.names[h] = append(f.names[h], x.Path)
+				f.sizes[h] = append(f.sizes[h], x.Size)
 			}
 			io.WriteString(w, "Ok.")
 		case "/api/v2/torrents/files":
@@ -121,7 +127,7 @@ func newFakeClient(t *testing.T) *fakeClient {
 			}
 			out := []map[string]interface{}{}
 			for i, n := range names {
-				out = append(out, map[string]interface{}{"index": i, "name": n, "size": 1})
+				out = append(out, map[string]interface{}{"index": i, "name": n, "size": f.sizes[strings.ToLower(r.Form.Get("hash"))][i]})
 			}
 			json.NewEncoder(w).Encode(out)
 		case "/api/v2/torrents/renameFile":

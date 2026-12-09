@@ -462,6 +462,38 @@ func canStripRoot(q client.Client) bool {
 	return ok && rs.CanStripRoot()
 }
 
+// clientPairs : les renommages pairs, avec l'index que le client donne à
+// chaque fichier. Le rang du .torrent n'est pas cet index : un .torrent avec
+// fichiers de bourrage (BEP 47) les compte, certains clients non. Chaque
+// fichier du .torrent (vf) est cherché, sans le bourrage, sous le chemin
+// qu'attend la stratégie (From, ou To sans racine) et à la même taille ;
+// sans équivalent unique, l'ajout est annulé.
+func clientPairs(got, vf []torrent.File, pairs []client.Rename, noRoot bool) ([]client.Rename, error) {
+	size := map[int]int64{}
+	for _, f := range vf {
+		size[f.Index] = f.Size
+	}
+	out := make([]client.Rename, len(pairs))
+	for i, p := range pairs {
+		want := p.From
+		if noRoot {
+			want = p.To
+		}
+		idx, found := 0, 0
+		for _, f := range got {
+			if f.Path == want && f.Size == size[p.Index] && !torrent.IsPadPath(f.Path) {
+				idx = f.Index
+				found++
+			}
+		}
+		if found != 1 {
+			return nil, errors.New("le client ne voit pas les mêmes noms que le .torrent : ajout annulé")
+		}
+		out[i] = client.Rename{Index: idx, From: p.From, To: p.To}
+	}
+	return out, nil
+}
+
 // addAndRename : ajout à l'arrêt, renommages dans le client, contrôle des
 // noms obtenus, puis vérification et surveillance (démarrage à 100 %).
 // noRoot : ajout sans le dossier racine du .torrent (voir wrappedRoot), les
@@ -487,31 +519,25 @@ func (e *Engine) addAndRename(ctx context.Context, tg Target, cfg *config.Config
 		removeAdded(q, hash)
 		return "", 0, err
 	}
-	// Le client voit-il les mêmes noms d'origine, aux mêmes rangs ?
-	var got map[int]string
+	// Le client voit-il les mêmes fichiers, sous les mêmes noms d'origine ?
+	var got []torrent.File
 	waitClient(ctx, func() bool {
 		files, _, err := q.Files(ctx, hash)
 		if err != nil || len(files) == 0 {
 			return false
 		}
-		got = map[int]string{}
-		for _, f := range files {
-			got[f.Index] = f.Path
-		}
+		got = files
 		return true
 	})
 	if got == nil {
 		return undo(errors.New("le client n'a pas confirmé l'ajout"))
 	}
+	cpairs, err := clientPairs(got, t.Files, pairs, noRoot)
+	if err != nil {
+		return undo(err)
+	}
 	n := 0
 	for _, p := range pairs {
-		want := p.From
-		if noRoot {
-			want = p.To
-		}
-		if got[p.Index] != want {
-			return undo(errors.New("le client ne voit pas les mêmes noms que le .torrent : ajout annulé"))
-		}
 		if p.From != p.To {
 			n++
 		}
@@ -523,7 +549,7 @@ func (e *Engine) addAndRename(ctx context.Context, tg Target, cfg *config.Config
 		e.Watch(tg.ID, key, t.Name, id, hash)
 		return hash, 0, nil
 	}
-	if err := q.RenameFiles(ctx, hash, pairs); err != nil {
+	if err := q.RenameFiles(ctx, hash, cpairs); err != nil {
 		return undo(err)
 	}
 	// Renommages faits ? (certains clients les appliquent en différé)
@@ -536,7 +562,7 @@ func (e *Engine) addAndRename(ctx context.Context, tg Target, cfg *config.Config
 		for _, f := range files {
 			now[f.Index] = f.Path
 		}
-		for _, p := range pairs {
+		for _, p := range cpairs {
 			if now[p.Index] != p.To {
 				return false
 			}

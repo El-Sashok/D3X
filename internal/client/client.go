@@ -76,8 +76,8 @@ type Client interface {
 	List(ctx context.Context, hashes []string) ([]Torrent, error)
 	// Export rend le .torrent d'origine ; ErrNoExport si le client ne sait pas.
 	Export(ctx context.Context, hash string) ([]byte, error)
-	// Files rend les fichiers (chemins actuels, avec la racine ; Index : rang
-	// dans le .torrent) et la taille totale, de quoi calculer les empreintes
+	// Files rend les fichiers (chemins actuels, avec la racine ; Index : celui du
+	// client, pas forcément le rang dans le .torrent) et la taille totale, de quoi calculer les empreintes
 	// sans le .torrent.
 	Files(ctx context.Context, hash string) ([]torrent.File, int64, error)
 	// CanRename : le client sait renommer les fichiers d'un torrent.
