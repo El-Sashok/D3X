@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -21,7 +22,20 @@ type Event struct {
 	ID       string    `json:"id,omitempty"` // fiche V3X
 	Detail   string    `json:"detail,omitempty"`
 	Path     string    `json:"path,omitempty"` // release locale (publication, lot)
+	// Publication : le client qui seede la release, son empreinte (fichiers et
+	// tailles) et si une fiche retirée du même contenu existait déjà.
+	Client  string `json:"client,omitempty"`
+	Content string `json:"content,omitempty"`
+	Sizes   string `json:"sizes,omitempty"`
+	Total   int64  `json:"total,omitempty"`
+	Gone    bool   `json:"gone,omitempty"`
 }
+
+// Détail d'un événement « published » : l'état de la fiche à l'envoi.
+const (
+	DetailActive  = "publiée"
+	DetailPending = "en attente de validation"
+)
 
 var mu sync.Mutex
 
@@ -97,6 +111,31 @@ func LastByPath() map[string]Event {
 		var e Event
 		if json.Unmarshal(sc.Bytes(), &e) == nil && e.Path != "" {
 			out[e.Path] = e
+		}
+	}
+	return out
+}
+
+// ByKind renvoie, du plus ancien au plus récent, les événements de ces genres.
+func ByKind(kinds ...string) []Event {
+	mu.Lock()
+	defer mu.Unlock()
+	p, err := config.Path(file)
+	if err != nil {
+		return nil
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var out []Event
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		var e Event
+		if json.Unmarshal(sc.Bytes(), &e) == nil && slices.Contains(kinds, e.Kind) {
+			out = append(out, e)
 		}
 	}
 	return out

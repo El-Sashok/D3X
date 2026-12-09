@@ -135,6 +135,8 @@ type Row struct {
 	// tracker, souvent sur des liens physiques). Publier et le Lot prennent
 	// la première que D3X sait lire (exodius19, 21/10/26).
 	Alts []RowCopy `json:"-"`
+	// Own : D3X a publié cette release, sa fiche n'est pas encore en seed pour V3X.
+	Own *Own `json:"own,omitempty"`
 
 	hash        string // info-hash de la copie dans son client
 	contentPath string
@@ -236,6 +238,8 @@ type Engine struct {
 	queue    []string
 	current  string
 	watches  map[string]*watch     // par info-hash V3X
+	own      map[string]*ownPub    // publications de D3X pas encore en seed, par info-hash
+	ownAt    time.Time             // dernier appel à V3X pour les fiches en attente
 	final    map[string]WatchState // dernier état connu des ajouts terminés
 	cancel   context.CancelFunc
 	applying bool
@@ -254,8 +258,9 @@ type Engine struct {
 
 // New crée le moteur et reprend la surveillance des ajouts en cours.
 func New(c Clients) *Engine {
-	e := &Engine{clients: c, rows: map[string]*Row{}, watches: map[string]*watch{}, final: map[string]WatchState{}, scan: Progress{Phase: "idle"}}
+	e := &Engine{clients: c, rows: map[string]*Row{}, watches: map[string]*watch{}, own: map[string]*ownPub{}, final: map[string]WatchState{}, scan: Progress{Phase: "idle"}}
 	e.loadWatches()
+	e.loadOwn()
 	go e.watchLoop()
 	return e
 }
@@ -386,6 +391,8 @@ func (e *Engine) runScan(ctx context.Context) error {
 	if len(lists) == 0 {
 		return errors.New(DownText(down))
 	}
+	e.noteOwnPaths(lists)
+	own := e.ownHashes()
 	e.mu.Lock()
 	e.scan.Warn = DownText(down)
 	e.mu.Unlock()
@@ -429,7 +436,7 @@ func (e *Engine) runScan(ctx context.Context) error {
 			}
 			g.copies = append(g.copies, t)
 			for _, h := range t.Trackers {
-				if isV3XHost(h) {
+				if isV3XHost(h) && !own[strings.ToLower(t.Hash)] {
 					g.onV3X = true
 					g.v3xOn = g.v3xOn || !t.Stopped
 				}
@@ -687,6 +694,7 @@ func (e *Engine) runScan(ctx context.Context) error {
 
 	e.mu.Lock()
 	e.rows = rows
+	e.reconcileOwnLocked()
 	e.touch()
 	e.mu.Unlock()
 	return nil
@@ -1044,6 +1052,9 @@ func (e *Engine) Rows() []Row {
 		c.Status = e.statusOf(r)
 		if w := e.watchOf(r); w != nil {
 			c.Progress, c.Detail = w.Progress, w.Detail
+		}
+		if p := e.ownOfLocked(r); p != nil {
+			c.Own = e.ownViewLocked(p)
 		}
 		out = append(out, c)
 	}

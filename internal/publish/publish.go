@@ -978,6 +978,10 @@ func (m *Manager) PublishCtx(parent context.Context, id string, fields map[strin
 		}
 		return errors.New("cette publication n'est plus disponible")
 	}
+	if fiche, ok := m.engine.OwnPublication(j.plan.ContentHash, j.plan.SizeHash, j.plan.Total); ok {
+		m.mu.Unlock()
+		return errors.New("D3X a déjà publié cette release : sa fiche " + v3x.TorrentURL(fiche) + " n'est pas encore en seed pour V3X")
+	}
 	j.State, j.Error, j.ErrorBody = StPublishing, "", ""
 	raw, name, clientID := j.raw, j.Name, j.Client
 	m.mu.Unlock()
@@ -1011,7 +1015,9 @@ func (m *Manager) PublishCtx(parent context.Context, id string, fields map[strin
 			j.InfoHash = strings.ToLower(up.InfoHash)
 		}
 		m.mu.Unlock()
-		journal.Add(journal.Event{Kind: "published", Name: name, InfoHash: up.InfoHash, ID: up.ID, Detail: statusLabel(up.Status), Path: j.src.Key(j.Path)})
+		ev := journal.Event{Kind: "published", Name: name, InfoHash: up.InfoHash, ID: up.ID, Detail: statusLabel(up.Status), Path: j.src.Key(j.Path), Client: clientID, Content: j.plan.ContentHash, Sizes: j.plan.SizeHash, Total: j.plan.Total, Gone: j.Gone != nil}
+		journal.Add(ev)
+		m.engine.TrackPublished(ev)
 
 		// Seed : le .torrent du site (avec ta passkey), dans le client
 		// choisi, sur les fichiers d'origine ou par liens.
@@ -1114,9 +1120,9 @@ func (m *Manager) seedExisting(ctx context.Context, j *Job, d *v3x.Match, client
 
 func statusLabel(s string) string {
 	if s == "active" {
-		return "publiée"
+		return journal.DetailActive
 	}
-	return "en attente de validation"
+	return journal.DetailPending
 }
 
 // private refuse les dossiers qui ne sont jamais des releases et gardent des

@@ -224,6 +224,9 @@ func (e *Engine) watchLoop() {
 	var failedAt time.Time
 	for {
 		time.Sleep(watchEvery)
+		if now := time.Now(); e.ownDue(now) {
+			go e.pollOwn(now)
+		}
 		// Les vérifications en cours, client par client. Les ajouts laissés à
 		// l'arrêt (« Vérification incomplète ») sont relus une fois par minute :
 		// retirés du client à la main, leur ligne restait en erreur dans D3X
@@ -273,6 +276,7 @@ func (e *Engine) watchLoop() {
 				cancel()
 				continue
 			}
+			e.noteOwnPaths([]Listed{{Target: *t, List: lst}})
 			byHash := map[string]client.Torrent{}
 			for _, x := range lst {
 				byHash[x.Hash] = x
@@ -544,6 +548,9 @@ func (e *Engine) forget(h string) {
 	}
 	e.final[h] = WatchState{Status: w.Status, Progress: w.Progress, Detail: w.Detail}
 	delete(e.watches, h)
+	if p := e.own[h]; p != nil && p.Active && w.Status == StSeeding {
+		e.closeOwnLocked(p, true, "")
+	}
 }
 
 // Busy dit si le moteur travaille : file d'ajout ou vérifications en cours.

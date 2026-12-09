@@ -169,6 +169,8 @@ type fakeSite struct {
 	srv      *httptest.Server
 	// refuse : le site rejette la publication (400, nfo_required).
 	refuse bool
+	// pending : le site accepte l'envoi en attente de validation.
+	pending bool
 	// uploads : envois reçus par un faux site écrit pour un test.
 	uploads atomic.Int32
 }
@@ -193,8 +195,12 @@ func newFakeSite(t *testing.T) *fakeSite {
 			f, _, _ := r.FormFile("file")
 			s.uploaded, _ = io.ReadAll(f)
 			p, _ := torrent.Parse(s.uploaded)
+			status := "active"
+			if s.pending {
+				status = "pending_review"
+			}
 			w.WriteHeader(http.StatusCreated)
-			json.NewEncoder(w).Encode(map[string]interface{}{"id": "aaaaaaaa-0000-4000-8000-000000000001", "status": "active", "infoHash": p.InfoHash, "uploadBonus": 400})
+			json.NewEncoder(w).Encode(map[string]interface{}{"id": "aaaaaaaa-0000-4000-8000-000000000001", "status": status, "infoHash": p.InfoHash, "uploadBonus": 400})
 		case strings.HasSuffix(r.URL.Path, "/download"):
 			d, _ := bencode.Decode(s.uploaded)
 			root := d.Root.(bencode.Dict)

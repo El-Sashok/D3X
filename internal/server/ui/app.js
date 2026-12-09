@@ -1112,9 +1112,17 @@ function canAdd(r) {
   return r.status === "add" || ((r.status === "renamed" || r.status === "same_video") && !!r.canAdd);
 }
 
+// Release que D3X vient de publier : son état, tant que la fiche n'est pas en seed pour V3X.
+function ownLabel(o) {
+  if (o.state === "checking") return o.progress >= 1 && o.detail ? "Publiée · " + o.detail : "Publiée · vérification du client " + Math.round(o.progress * 100) + " %";
+  if (o.state === "failed") return "Publiée · vérification incomplète";
+  if (o.state === "pending") return "Publiée · en attente de validation";
+  return "Publiée";
+}
+
 // Ligne « Pas sur V3X » qu'on peut choisir pour la publier.
 function canPick(r) {
-  return r.status === "none" && !!r.path;
+  return r.status === "none" && !!r.path && !r.own;
 }
 
 function setOf(r) {
@@ -1251,7 +1259,7 @@ function hideForbidden() {
 // Gardé sur l'appareil.
 const IGNORABLE = ["none", "add", "renamed", "same_video"];
 function ignorable(r) {
-  return IGNORABLE.includes(r.status);
+  return IGNORABLE.includes(r.status) && !r.own;
 }
 let ignCache = null;
 function ignoredSet() {
@@ -1678,7 +1686,9 @@ function rowEl(r) {
 
   const tdE = el("td");
   const box = el("div", "state");
-  const [label, kind] = r.status === "renamed" && r.canAdd
+  const [label, kind] = r.own
+    ? [ownLabel(r.own), r.own.state === "failed" ? "bad" : "warn"]
+    : r.status === "renamed" && r.canAdd
     ? ["À ajouter sous tes noms", "add"]
     : r.status === "same_video" && r.canAdd
       ? ["À poser sur ta copie", "add"] // même vidéo, autre forme (1.1.71)
@@ -1688,6 +1698,22 @@ function rowEl(r) {
           ? ["À l'arrêt", "warn"] // torrent V3X arrêté dans le client : ne seede pas (Encrypted_Shards, 1.1.45)
           : STATUS[r.status] || [r.status, ""];
   box.append(el("span", "pill " + kind, label));
+  if (r.own && r.own.state === "checking" && r.own.progress > 0) {
+    const bar = el("div", "mini");
+    const i = el("i");
+    i.style.width = Math.round(r.own.progress * 100) + "%";
+    bar.append(i);
+    bar.title = Math.round(r.own.progress * 100) + " %";
+    box.append(bar);
+  }
+  if (r.own) {
+    const a = el("a", "btn small", "Fiche V3X");
+    a.href = r.own.url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    a.title = "Ouvre la fiche que D3X vient de publier : elle passe dans « Déjà en seed pour V3X » quand elle est en ligne et vérifiée.";
+    box.append(a);
+  }
   if (r.status === "checking" && r.progress > 0) {
     const bar = el("div", "mini");
     const i = el("i");
