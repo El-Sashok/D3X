@@ -91,13 +91,16 @@ type Options struct {
 	Cap       float64 `json:"cap"`       // Gio par release, 0 : sans plafond
 	Max       float64 `json:"max"`       // publications au plus, 0 : sans limite (2,5 comme la page : arrêt après 3)
 	MaxGiB    float64 `json:"maxGib"`    // Gio publiés par lot, 0 : sans limite
+	// ClientTorrent : releases venues de Cross-seed, que tes clients seedent
+	// déjà : le .torrent du client est repris, jamais de hachage ni de plafond.
+	ClientTorrent bool `json:"clientTorrent,omitempty"`
 }
 
 // Entry : une release du lot et ce que le lot en a fait.
 type Entry struct {
 	releases.Entry
 	Last     *journal.Event  `json:"last,omitempty"`
-	State    string          `json:"state"` // pending, ready, review, simulated, published, duplicate, ignored, error
+	State    string          `json:"state"` // pending, ready, review, simulated, published, duplicate, ignored, error, client
 	Detail   string          `json:"detail"`
 	Job      string          `json:"job,omitempty"`
 	Active   bool            `json:"active,omitempty"`   // publiée et active (pas en attente de validation)
@@ -107,6 +110,9 @@ type Entry struct {
 	// release reste affichée, grisée, et le lot ne la prend jamais.
 	Tags    []string `json:"tags,omitempty"`
 	Skipped bool     `json:"skipped,omitempty"`
+	// InClient : le client qui seede déjà la release ; hors Cross-seed, le lot
+	// ne la prend pas (état « client »).
+	InClient string `json:"inClient,omitempty"`
 
 	linksRefused string // option « liens » refusée pour cette publication : la raison, dite sur la ligne
 }

@@ -21,17 +21,21 @@ import (
 // fakeDeps : chaque méthode a un champ-fonction ; non défini, elle rend une
 // valeur neutre. events garde le journal.
 type fakeDeps struct {
-	mu       sync.Mutex
-	events   []journal.Event
-	entries  []releases.Entry
-	last     map[string]journal.Event
-	holds    []time.Duration
-	linksSet map[string]bool
-	linksErr error
-	tags     map[string][]string
-	tagsErr  error
-	skipTags map[string]bool
-	tagsAsk  []string // les chemins demandés à Tags
+	mu         sync.Mutex
+	events     []journal.Event
+	entries    []releases.Entry
+	last       map[string]journal.Event
+	holds      []time.Duration
+	linksSet   map[string]bool
+	linksErr   error
+	tags       map[string][]string
+	tagsErr    error
+	skipTags   map[string]bool
+	seeded     map[string]string
+	seededErr  error
+	seededAsk  []string        // les chemins demandés à Seeded
+	tagsAsk    []string        // les chemins demandés à Tags
+	clientOnly map[string]bool // PubStart : la release ne doit pas être hachée
 
 	pubStart   func(path string) (*publish.Job, error)
 	pubDup     func(path string) (*v3x.Match, error)
@@ -81,6 +85,12 @@ func (d *fakeDeps) Tags(_ context.Context, _ source.Source, paths []string) (map
 	return d.tags, d.tagsErr
 }
 func (d *fakeDeps) SkipTags() map[string]bool { return d.skipTags }
+func (d *fakeDeps) Seeded(_ context.Context, _ source.Source, paths []string) (map[string]string, error) {
+	d.mu.Lock()
+	d.seededAsk = append([]string(nil), paths...)
+	d.mu.Unlock()
+	return d.seeded, d.seededErr
+}
 
 func (d *fakeDeps) Source(id string) (source.Source, error) { return source.Local{}, nil }
 func (d *fakeDeps) Exclude() []string                       { return nil }
@@ -96,7 +106,13 @@ func (d *fakeDeps) Entries(_ context.Context, _ source.Source, paths []string) (
 	return out, nil
 }
 func (d *fakeDeps) LastByPath() map[string]journal.Event { return d.last }
-func (d *fakeDeps) PubStart(ctx context.Context, _ source.Source, path string) (*publish.Job, error) {
+func (d *fakeDeps) PubStart(ctx context.Context, _ source.Source, path string, clientOnly bool) (*publish.Job, error) {
+	d.mu.Lock()
+	if d.clientOnly == nil {
+		d.clientOnly = map[string]bool{}
+	}
+	d.clientOnly[path] = clientOnly
+	d.mu.Unlock()
 	d.sawCtx(ctx, "PubStart")
 	if d.pubStart == nil {
 		return nil, errors.New("pas de publication dans ce test")
@@ -568,4 +584,255 @@ func TestEngineSkipTagsUnread(t *testing.T) {
 	if k := d.kinds(); len(k) != 0 {
 		t.Errorf("journal : %v", k)
 	}
+}
+
+func TestEngineClientTorrentNeverHashes(t *testing.T) {
+	d := &fakeDeps{entries: []releases.Entry{
+		{Name: "Enorme", Path: "/r/Enorme", Video: true, Size: 400 << 30},
+		{Name: "Fictive.Show.S01", Path: "/r/Fictive.Show.S01", Video: true, Size: 10},
+	}}
+	d.pubStart = func(path string) (*publish.Job, error) {
+		return &publish.Job{ID: path, State: publish.StHashing}, nil
+	}
+	d.pubGet = func(id string) (*publish.Job, bool) {
+		return &publish.Job{ID: id, State: publish.StError, Error: publish.NoClientTorrentText, NoClientTorrent: true}, true
+	}
+	e := New(d)
+	if _, err := e.Start(Spec{Source: "local", Paths: []string{"/r/Enorme", "/r/Fictive.Show.S01"}, Options: Options{Sim: true, Video: true, Cap: 300, ClientTorrent: true}}); err != nil {
+		t.Fatal(err)
+	}
+	r := waitDone(t, e)
+	for _, p := range []string{"/r/Enorme", "/r/Fictive.Show.S01"} {
+		en := entryByPath(r, p)
+		if en == nil || en.State != "review" || en.Detail != publish.NoClientTorrentText {
+			t.Errorf("%s : %+v", p, en)
+		}
+		d.mu.Lock()
+		only := d.clientOnly[p]
+		d.mu.Unlock()
+		if !only {
+			t.Errorf("%s : publication lancée sans interdire le hachage", p)
+		}
+	}
+}
+
+// Le lot est pour les dossiers qu'aucun client ne seede : une release seedée
+// passe à « client », jamais hachée ni écrite au journal (sa recherche de
+// doublon est comptée au total) ; une
+// release déjà publiée ou ignorée garde son état ; sans client qui la seede,
+// elle est traitée comme d'habitude.
+func TestEngineSeededByClient(t *testing.T) {
+	d := &fakeDeps{
+		entries: []releases.Entry{
+			{Name: "Fictive.Show.S01", Path: "/r/Fictive.Show.S01", Video: true, Size: 10},
+			{Name: "Fictive.Film.2020", Path: "/r/Fictive.Film.2020", Exec: true, Size: 10},
+			{Name: "Fictive.Publiee", Path: "/r/Fictive.Publiee", Video: true, Size: 10},
+			{Name: "Fictive.Ignoree", Path: "/r/Fictive.Ignoree", Video: true, Size: 10},
+		},
+		last:   map[string]journal.Event{"/r/Fictive.Publiee": {Kind: "published", Detail: "publiée · Films ▸ Film"}, "/r/Fictive.Ignoree": {Kind: "batch_ignored", Detail: "pas envie"}},
+		seeded: map[string]string{"/r/Fictive.Show.S01": "Seedbox", "/r/Fictive.Publiee": "Seedbox", "/r/Fictive.Ignoree": "PC"},
+	}
+	d.pubStart = func(path string) (*publish.Job, error) {
+		return nil, errors.New("hachage interdit pour " + path)
+	}
+	e := New(d)
+	r, err := e.Start(Spec{Dir: "/r", Source: "local", Paths: []string{"/r/Fictive.Show.S01", "/r/Fictive.Film.2020", "/r/Fictive.Publiee", "/r/Fictive.Ignoree"}, Options: Options{Sim: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Total != 2 {
+		t.Fatalf("démarrage : total %d", r.Total)
+	}
+	r = waitDone(t, e)
+	if r.Done != 2 {
+		t.Errorf("traitées : %d", r.Done)
+	}
+	if en := entryByPath(r, "/r/Fictive.Show.S01"); en == nil || en.State != "client" || en.Detail != "seedée par Seedbox : elle se publie depuis Cross-seed" || en.InClient != "Seedbox" {
+		t.Errorf("seedée : %+v", en)
+	}
+	if en := entryByPath(r, "/r/Fictive.Publiee"); en == nil || en.State != "published" || en.Detail != "publiée · Films ▸ Film" || en.InClient != "Seedbox" {
+		t.Errorf("publiée : %+v", en)
+	}
+	if en := entryByPath(r, "/r/Fictive.Ignoree"); en == nil || en.State != "ignored" || en.Detail != "pas envie" {
+		t.Errorf("ignorée : %+v", en)
+	}
+	if en := entryByPath(r, "/r/Fictive.Film.2020"); en == nil || en.State != "review" || en.InClient != "" {
+		t.Errorf("libre : %+v", en)
+	}
+	d.mu.Lock()
+	_, started := d.clientOnly["/r/Fictive.Show.S01"]
+	d.mu.Unlock()
+	if started {
+		t.Error("PubStart appelé pour une release seedée")
+	}
+	if k := d.kinds(); k["/r/Fictive.Show.S01"] != "" {
+		t.Errorf("journal : %v (rien pour une seedée)", k)
+	}
+}
+
+// Cross-seed (ClientTorrent) traite justement les releases que les clients
+// seedent, et ne relit pas les clients pour cela.
+func TestEngineSeededClientTorrent(t *testing.T) {
+	d := &fakeDeps{
+		entries:   []releases.Entry{{Name: "Fictive.Show.S01", Path: "/r/Fictive.Show.S01", Video: true, Size: 10}},
+		seeded:    map[string]string{"/r/Fictive.Show.S01": "Seedbox"},
+		seededErr: errors.New("ne doit pas être demandé"),
+	}
+	d.pubStart = func(path string) (*publish.Job, error) {
+		return &publish.Job{ID: path, State: publish.StHashing}, nil
+	}
+	d.pubGet = func(id string) (*publish.Job, bool) {
+		return &publish.Job{ID: id, State: publish.StError, Error: publish.NoClientTorrentText, NoClientTorrent: true}, true
+	}
+	e := New(d)
+	r, err := e.Start(Spec{Source: "local", Paths: []string{"/r/Fictive.Show.S01"}, Options: Options{Sim: true, ClientTorrent: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Total != 1 || d.seededAsk != nil {
+		t.Fatalf("total %d, clients lus : %v", r.Total, d.seededAsk)
+	}
+	r = waitDone(t, e)
+	if en := entryByPath(r, "/r/Fictive.Show.S01"); en == nil || en.State != "review" || en.InClient != "" {
+		t.Errorf("Cross-seed : %+v", en)
+	}
+	d.mu.Lock()
+	only := d.clientOnly["/r/Fictive.Show.S01"]
+	d.mu.Unlock()
+	if !only {
+		t.Error("release de Cross-seed non traitée")
+	}
+}
+
+// Un client qu'on ne peut pas lire arrête le lot : il ne hache pas ce qu'il ne
+// peut pas écarter.
+func TestEngineSeededUnread(t *testing.T) {
+	refus := errors.New("Le client Seedbox ne répond pas : le lot ne part pas")
+	d := &fakeDeps{entries: []releases.Entry{{Name: "Fictive.Show.S01", Path: "/r/Fictive.Show.S01", Exec: true, Size: 10}}, seededErr: refus}
+	e := New(d)
+	if r, err := e.Start(Spec{Dir: "/r", Source: "local", Paths: []string{"/r/Fictive.Show.S01"}}); err != refus || r != nil {
+		t.Fatalf("client muet : %v, %+v", err, r)
+	}
+	if e.State() != nil || e.Running() {
+		t.Fatal("un lot est parti sans connaître ce que les clients seedent")
+	}
+	if k := d.kinds(); len(k) != 0 {
+		t.Errorf("journal : %v", k)
+	}
+}
+
+// Cross-seed refait le crible : une release « déjà présente », « dans ton
+// client » ou en erreur (sans erreur de lecture) repart du début, une fiche
+// gardée reste prête, publiée et ignorée gardent leur état.
+func TestEngineClientTorrentRedoes(t *testing.T) {
+	d := &fakeDeps{
+		entries: []releases.Entry{
+			{Name: "Fictive.Dup", Path: "/r/Fictive.Dup", Video: true, Size: 10},
+			{Name: "Fictive.Err", Path: "/r/Fictive.Err", Video: true, Size: 10},
+			{Name: "Fictive.Cli", Path: "/r/Fictive.Cli", Video: true, Size: 10},
+			{Name: "Fictive.Prete", Path: "/r/Fictive.Prete", Video: true, Size: 10},
+			{Name: "Fictive.Publiee", Path: "/r/Fictive.Publiee", Video: true, Size: 10},
+			{Name: "Fictive.Ignoree", Path: "/r/Fictive.Ignoree", Video: true, Size: 10},
+			{Name: "Fictive.Illisible", Path: "/r/Fictive.Illisible", Video: true, Size: 10, Error: "illisible"},
+		},
+		last: map[string]journal.Event{
+			"/r/Fictive.Dup":       {Kind: "batch_duplicate", Detail: "déjà présent"},
+			"/r/Fictive.Err":       {Kind: "batch_error", Detail: "HTTP 502"},
+			"/r/Fictive.Cli":       {Kind: "batch_error", Detail: "autre"},
+			"/r/Fictive.Prete":     {Kind: "batch_ready", Detail: "prête"},
+			"/r/Fictive.Publiee":   {Kind: "published", Detail: "publiée"},
+			"/r/Fictive.Ignoree":   {Kind: "batch_ignored", Detail: "pas envie"},
+			"/r/Fictive.Illisible": {Kind: "batch_error", Detail: "ancienne"},
+		},
+	}
+	paths := []string{"/r/Fictive.Dup", "/r/Fictive.Err", "/r/Fictive.Cli", "/r/Fictive.Prete", "/r/Fictive.Publiee", "/r/Fictive.Ignoree", "/r/Fictive.Illisible"}
+	r, err := New(d).Start(Spec{Source: "local", Paths: paths, Options: Options{Sim: true, ClientTorrent: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"/r/Fictive.Dup": "pending", "/r/Fictive.Err": "pending", "/r/Fictive.Cli": "pending", "/r/Fictive.Prete": "ready", "/r/Fictive.Publiee": "published", "/r/Fictive.Ignoree": "ignored", "/r/Fictive.Illisible": "error"}
+	for p, st := range want {
+		if en := entryByPath(r, p); en == nil || en.State != st {
+			t.Errorf("%s : %+v, attendu %s", p, en, st)
+		}
+	}
+	if r.Total != 4 {
+		t.Errorf("total %d, attendu 4", r.Total)
+	}
+}
+
+// Cross-seed : une reprise arrêtée parce que le torrent du client télécharge
+// encore ou se vérifie va à « À vérifier » avec son message.
+func TestEngineClientTorrentFolderBusy(t *testing.T) {
+	d := &fakeDeps{entries: []releases.Entry{{Name: "Fictive.Show.S01", Path: "/r/Fictive.Show.S01", Video: true, Size: 10}}}
+	d.pubStart = func(path string) (*publish.Job, error) {
+		return &publish.Job{ID: path, State: publish.StHashing}, nil
+	}
+	d.pubGet = func(id string) (*publish.Job, bool) {
+		return &publish.Job{ID: id, State: publish.StError, Error: "Seedbox télécharge encore ce dossier", FolderBusy: true}, true
+	}
+	e := New(d)
+	if _, err := e.Start(Spec{Source: "local", Paths: []string{"/r/Fictive.Show.S01"}, Options: Options{Sim: true, ClientTorrent: true}}); err != nil {
+		t.Fatal(err)
+	}
+	r := waitDone(t, e)
+	if en := entryByPath(r, "/r/Fictive.Show.S01"); en == nil || en.State != "review" || en.Detail != "Seedbox télécharge encore ce dossier" {
+		t.Errorf("dossier occupé : %+v", en)
+	}
+}
+
+// Une release seedée par un client n'est jamais hachée, mais son doublon est
+// cherché : déjà sur V3X, elle passe à « Déjà présent » (journal compris) ;
+// sinon, ou si la recherche échoue, elle reste « Dans ton client », sans
+// ligne au journal.
+func TestEngineSeededDuplicateCheck(t *testing.T) {
+	d := &fakeDeps{
+		entries: []releases.Entry{
+			{Name: "Fictive.Dup", Path: "/r/Fictive.Dup", Video: true, Size: 10},
+			{Name: "Fictive.Neuve", Path: "/r/Fictive.Neuve", Video: true, Size: 10},
+			{Name: "Fictive.Panne", Path: "/r/Fictive.Panne", Video: true, Size: 10},
+		},
+		seeded: map[string]string{"/r/Fictive.Dup": "Seedbox", "/r/Fictive.Neuve": "Seedbox", "/r/Fictive.Panne": "PC"},
+	}
+	d.pubStart = func(path string) (*publish.Job, error) {
+		return nil, errors.New("hachage interdit pour " + path)
+	}
+	d.pubDup = func(path string) (*v3x.Match, error) {
+		switch path {
+		case "/r/Fictive.Dup":
+			return &v3x.Match{ID: "id-dup", Name: "Fictive.Dup"}, nil
+		case "/r/Fictive.Panne":
+			return nil, errors.New("V3X injoignable")
+		}
+		return nil, nil
+	}
+	e := New(d)
+	r, err := e.Start(Spec{Dir: "/r", Source: "local", Paths: []string{"/r/Fictive.Dup", "/r/Fictive.Neuve", "/r/Fictive.Panne"}, Options: Options{Sim: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Total != 3 {
+		t.Fatalf("total %d", r.Total)
+	}
+	r = waitDone(t, e)
+	if r.Done != 3 {
+		t.Errorf("traitées : %d", r.Done)
+	}
+	if en := entryByPath(r, "/r/Fictive.Dup"); en == nil || en.State != "duplicate" || en.Detail != dupText(&v3x.Match{ID: "id-dup", Name: "Fictive.Dup"}) || en.InClient != "Seedbox" {
+		t.Errorf("doublon : %+v", en)
+	}
+	for _, p := range []string{"/r/Fictive.Neuve", "/r/Fictive.Panne"} {
+		if en := entryByPath(r, p); en == nil || en.State != "client" {
+			t.Errorf("%s : %+v", p, en)
+		}
+	}
+	k := d.kinds()
+	if k["/r/Fictive.Dup"] != "batch_duplicate" || k["/r/Fictive.Neuve"] != "" || k["/r/Fictive.Panne"] != "" {
+		t.Errorf("journal : %v", k)
+	}
+	d.mu.Lock()
+	for p, only := range d.clientOnly {
+		t.Errorf("PubStart appelé pour %s (%v)", p, only)
+	}
+	d.mu.Unlock()
 }

@@ -31,10 +31,16 @@ type Deps interface {
 	Tags(ctx context.Context, src source.Source, paths []string) (map[string][]string, error)
 	// SkipTags : les étiquettes à ne jamais publier, en minuscules (Réglages ▸ Ajouts).
 	SkipTags() map[string]bool
+	// Seeded : pour chaque chemin qu'un client seede (sa release, dossier ou fichier
+	// seul), le nom de ce client. Erreur (le lot ne part pas) si un client réglé
+	// n'a pas pu être lu : le lot ne hache rien qu'il ne peut écarter.
+	Seeded(ctx context.Context, src source.Source, paths []string) (map[string]string, error)
 
 	// Publication (publish.Manager). PubStart cherche un doublon sur V3X
 	// (Job.DupError s'il n'a pas répondu) ; PubPublish envoie la release.
-	PubStart(ctx context.Context, src source.Source, path string) (*publish.Job, error)
+	// clientOnly : reprendre le .torrent du client, sans jamais hacher (release
+	// venue de Cross-seed).
+	PubStart(ctx context.Context, src source.Source, path string, clientOnly bool) (*publish.Job, error)
 	// PubDuplicate : la release de V3X qui a ces fichiers (ou ces tailles),
 	// sans rien hacher ; nil si aucune, ou si sa fiche est retirée. Erreur si
 	// le site n'a pas répondu (*publish.SearchError) ou si la liste des fichiers

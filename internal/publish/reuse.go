@@ -11,7 +11,6 @@ import (
 	"github.com/V3x0rV3x/D3X/internal/client"
 	"github.com/V3x0rV3x/D3X/internal/crossseed"
 	"github.com/V3x0rV3x/D3X/internal/maketorrent"
-	"github.com/V3x0rV3x/D3X/internal/names"
 	"github.com/V3x0rV3x/D3X/internal/pathmap"
 	"github.com/V3x0rV3x/D3X/internal/source"
 	"github.com/V3x0rV3x/D3X/internal/torrent"
@@ -210,6 +209,9 @@ func busyPercent(e client.Torrent) int {
 	return int(f * 100)
 }
 
+// NoClientTorrentText : StartClient n'a trouvé aucun .torrent à reprendre.
+const NoClientTorrentText = "aucun de tes clients ne seede ce dossier avec un .torrent reprenable tel quel : une release de Cross-seed n'est jamais hachée"
+
 // busyText dit pourquoi le torrent e du client name ne peut pas servir de
 // source tant qu'il est en cours ; vide quand il est complet, vérifié et sans
 // fichier décoché.
@@ -225,14 +227,6 @@ func busyText(name string, e client.Torrent) string {
 		return "des fichiers du torrent de " + name + " qui seede ce dossier sont décochés : coche-les et laisse-le finir"
 	}
 	return ""
-}
-
-// seedsRelease : le client de l, qui voit le dossier parent de la release où
-// place le dit, a-t-il pour contenu de e la release elle-même (le dossier, ou
-// le fichier seul) ? Un sous-dossier n'est pas la release ; un torrent sans
-// racine l'est quand son dossier d'enregistrement est la release.
-func seedsRelease(e client.Torrent, dir, name string) bool {
-	return client.SamePath(names.FromDisk(e.ContentPath), crossseed.ClientJoin(dir, name))
 }
 
 // seeder : un torrent d'un de tes clients qui seede la release.
@@ -270,7 +264,7 @@ func seedersOf(ctx context.Context, env *crossseed.Env, src source.Source, p *ma
 		}
 		dir := place(l.Target, l.List, parent, entries, onMachine(src, l.Target.Host)).dir
 		for _, e := range l.List {
-			if !seedsRelease(e, dir, p.Name) {
+			if !crossseed.SeedsRelease(e, dir, p.Name) {
 				continue
 			}
 			list = append(list, seeder{l.Target, e})

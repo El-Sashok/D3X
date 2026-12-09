@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/V3x0rV3x/D3X/internal/config"
@@ -121,6 +122,19 @@ func TestLotSkipTags(t *testing.T) {
 		if e := x.(map[string]interface{}); e["tags"] != nil || e["skipped"] != nil {
 			t.Errorf("sans réglage, étiquettes lues : %v", e)
 		}
+	}
+	// Sans réglage, les clients sont lus quand même : la release qu'un client
+	// seede le dit, et le client muet est signalé à part.
+	inClient := map[string]interface{}{}
+	for _, x := range out["entries"].([]interface{}) {
+		e := x.(map[string]interface{})
+		inClient[filepath.Base(e["path"].(string))] = e["inClient"]
+	}
+	if inClient["Film.Libre.2021"] == nil || inClient["Film.Libre.2021"] == "" || inClient["Serie.S01"] != nil {
+		t.Errorf("clients seedeurs : %v", inClient)
+	}
+	if warn, _ := out["clientsWarn"].(string); !strings.Contains(warn, "Seedbox") {
+		t.Errorf("client injoignable non signalé : %q", out["clientsWarn"])
 	}
 
 	// Sans client réglé : pas de colonne à montrer, rien d'écarté.

@@ -95,10 +95,13 @@ type Job struct {
 	ReuseSkipped []string `json:"reuseSkipped,omitempty"`
 	// FolderBusy : la reprise s'est arrêtée parce qu'un torrent de tes clients qui
 	// seede le dossier est encore en cours (Error le dit).
-	FolderBusy bool   `json:"folderBusy,omitempty"`
-	InfoHash   string `json:"infoHash,omitempty"`
-	Error      string `json:"error,omitempty"`
-	ErrorBody  string `json:"errorBody,omitempty"`
+	FolderBusy bool `json:"folderBusy,omitempty"`
+	// NoClientTorrent : StartClient n'a trouvé aucun .torrent de tes clients à
+	// reprendre tel quel (Error le dit) ; rien n'a été haché.
+	NoClientTorrent bool   `json:"noClientTorrent,omitempty"`
+	InfoHash        string `json:"infoHash,omitempty"`
+	Error           string `json:"error,omitempty"`
+	ErrorBody       string `json:"errorBody,omitempty"`
 	// DupError : la recherche de doublon sur V3X n'a pas répondu (la raison) ;
 	// Duplicate et Gone ne disent alors rien. Publier passe outre (le site
 	// refuse un doublon à l'envoi) ; le Lot ne range pas la release sans savoir.
@@ -142,6 +145,7 @@ type Job struct {
 	cancel  context.CancelFunc
 
 	reuseEnv   *crossseed.Env // les clients où chercher un .torrent à reprendre
+	clientOnly bool           // StartClient : jamais de hachage
 	dupContent string         // la signature des fichiers avec laquelle Duplicate a été trouvé
 }
 
@@ -248,7 +252,7 @@ func newID() string {
 // reprise du .torrent d'un client si elle est réglée. Rend une copie de la
 // tâche, comme Get : le hachage écrit la tâche vivante.
 func (m *Manager) Start(src source.Source, where string) (*Job, error) {
-	return m.start(context.Background(), src, where, true)
+	return m.start(context.Background(), src, where, reuseSetting)
 }
 
 // SearchError : la recherche de doublon sur V3X n'a pas répondu.
@@ -285,10 +289,26 @@ func (m *Manager) Duplicate(parent context.Context, src source.Source, where str
 // le site au lieu d'échouer. Le hachage, lui, ne dépend jamais de parent, et il
 // n'y a jamais de reprise du .torrent d'un client : le Lot hache toujours.
 func (m *Manager) StartCtx(parent context.Context, src source.Source, where string) (*Job, error) {
-	return m.start(parent, src, where, false)
+	return m.start(parent, src, where, reuseOff)
 }
 
-func (m *Manager) start(parent context.Context, src source.Source, where string, reuse bool) (*Job, error) {
+// StartClient : StartCtx pour une release venue de Cross-seed, que tes clients
+// seedent déjà. Le .torrent du client est repris quel que soit le réglage, et
+// rien n'est jamais haché : sans .torrent reprenable, la tâche finit en erreur
+// avec NoClientTorrent.
+func (m *Manager) StartClient(parent context.Context, src source.Source, where string) (*Job, error) {
+	return m.start(parent, src, where, reuseOnly)
+}
+
+type reuseMode int
+
+const (
+	reuseOff reuseMode = iota
+	reuseSetting
+	reuseOnly
+)
+
+func (m *Manager) start(parent context.Context, src source.Source, where string, mode reuseMode) (*Job, error) {
 	if err := private(src, where); err != nil {
 		return nil, err
 	}
@@ -333,9 +353,10 @@ func (m *Manager) start(parent context.Context, src source.Source, where string,
 	defer cancel()
 	// Le client qui seedera, et où il voit le dossier parent.
 	j.setPlace(pick(ctx, env, src, src.Dir(plan.Root)), cfg)
-	if reuse && cfg.ReuseClientTorrent {
+	if mode == reuseOnly || mode == reuseSetting && cfg.ReuseClientTorrent {
 		j.reuseEnv = env
 	}
+	j.clientOnly = mode == reuseOnly
 
 	// L'annulation existe avant le hachage : posée dans la goroutine, elle
 	// manquait à un Cancel arrivé juste après Start (le Lot annule tout de
@@ -402,6 +423,14 @@ func (m *Manager) hash(ctx context.Context, j *Job) {
 			j.PieceLength, j.Reused, j.ReuseName, j.ReuseSkipped = r.PieceLength, true, r.Name, r.Skipped
 		}
 		m.mu.Unlock()
+	}
+	if !reused && j.clientOnly {
+		m.mu.Lock()
+		if j.State == StHashing {
+			j.State, j.Error, j.NoClientTorrent = StError, NoClientTorrentText, true
+		}
+		m.mu.Unlock()
+		return
 	}
 	if !reused {
 		raw, cached, err = j.src.Hash(ctx, j.plan, j.exclude, "D3X "+m.version, func(done, total int64) {
@@ -862,49 +891,10 @@ func (j *Job) setPlace(p placement, cfg *config.Config) {
 	j.Links = cfg != nil && cfg.Links.On && cfg.Links.Publish && j.LinksDir != ""
 }
 
-// place : où le client t voit le dossier parent. Règle enregistrée, sinon
-// devinée d'après les torrents qu'il a déjà dans ce dossier (list), sinon le
-// même chemin. votes : torrents du client rangés dans ce dossier. local : le
-// client tourne sur la machine des fichiers.
+// place : où le client t voit le dossier parent (crossseed.Place).
 func place(t crossseed.Target, list []client.Torrent, parent string, names []string, local bool) placement {
-	p := placement{t: t, dir: parent}
-	if pathmap.Covers(parent, t.PathMap) {
-		p.dir = pathmap.ToClient(parent, t.PathMap)
-		return p
-	}
-	if len(list) == 0 {
-		return p
-	}
-	paths := make([]string, 0, len(list))
-	for _, x := range list {
-		paths = append(paths, x.ContentPath)
-	}
-	if rule, n := pathmap.SuggestNames(parent, names, paths); n > 0 {
-		p.votes = n
-		// Client sur ce PC et même lecteur Windows des deux côtés : il voit ce
-		// dossier tel quel, rien à traduire. Un autre dossier du même disque
-		// aux mêmes noms n'est qu'une autre copie (cross-seed, Encrypted_Shards
-		// 21/11). Un lecteur réseau vu autrement par le client reste deviné.
-		if rule.To != "" && !(local && winVolume(parent) != "" && winVolume(parent) == winVolume(rule.To)) {
-			p.guess = &rule
-			p.dir = rule.To
-		}
-	}
-	return p
-}
-
-// winVolume : le lecteur (« c: ») ou le partage (« \\nas\films ») d'un chemin
-// Windows, en minuscules ; "" pour un autre chemin.
-func winVolume(p string) string {
-	if len(p) >= 2 && p[1] == ':' {
-		return strings.ToLower(p[:2])
-	}
-	if strings.HasPrefix(p, `\\`) {
-		if parts := strings.SplitN(p[2:], `\`, 3); len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
-			return strings.ToLower(`\\` + parts[0] + `\` + parts[1])
-		}
-	}
-	return ""
+	dir, guess, votes := crossseed.Place(t, list, parent, names, local)
+	return placement{t: t, dir: dir, guess: guess, votes: votes}
 }
 
 // pick choisit le client qui seedera une release du dossier parent : celui
@@ -1179,3 +1169,6 @@ func pubConfig(cfg *config.Config) *config.Config {
 	// d'origine rangée, il reste le texte autour.
 	return crossseed.WithCategory(&c, "")
 }
+
+// OnMachine : le client d'hôte host tourne-t-il là où sont les fichiers ?
+func OnMachine(src source.Source, host string) bool { return onMachine(src, host) }

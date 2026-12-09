@@ -23,6 +23,7 @@ const lot = {
   skipSet: new Set(), // le même, en minuscules
   tagged: false, // étiquettes à ne jamais publier réglées et au moins un client : la colonne « Étiquettes » s'affiche
   tagsWarn: "", // un client n'a pas répondu : ses étiquettes manquent
+  clientsWarn: "", // un client n'a pas répondu : ses releases seedées manquent
   sort: { key: "", dir: 1 }, // tri de la liste : "" (ordre du dossier), name ou size ; dir 1 croissant, -1 décroissant
 };
 
@@ -33,30 +34,49 @@ const LOT_TABS = [
   // « À vérifier » plutôt que « À revoir » (AntoineAngel, 22/10/26) ; le bouton
   // « Revoir » de chaque ligne garde son nom : il ouvre la release dans Publier.
   ["review", "À vérifier", "Le lot n'a pas osé : la raison est sur la ligne. « Revoir » l'ouvre dans Publier."],
-  ["simulated", "Simulé", "Le lot l'aurait publiée. Décoche Simulation pour le faire pour de vrai."],
-  ["published", "Publié", "Publiée sur V3X et mise en seed."],
-  ["duplicate", "Déjà présent", "Déjà sur V3X : rien à publier. « Revoir » la met en seed avec tes fichiers (ou la Médiathèque, s'ils portent d'autres noms)."],
-  ["ignored", "Ignoré", "Écartée à la main : les lots la sautent."],
+  ["simulated", "Simulée", "Le lot l'aurait publiée. Décoche Simulation pour le faire pour de vrai."],
+  ["published", "Publiée", "Publiée sur V3X et mise en seed."],
+  ["duplicate", "Déjà sur V3X", "Déjà sur V3X : rien à publier. « Revoir » la met en seed avec tes fichiers (ou la Médiathèque, s'ils portent d'autres noms)."],
+  ["client", "Dans ton client", "Un client la seede déjà et elle n'est pas sur V3X : le lot ne la hache jamais. Elle se publie depuis Cross-seed ▸ Pas sur V3X, où son .torrent est pris dans le client."],
+  ["ignored", "Ignorée", "Écartée à la main : les lots la sautent."],
   ["error", "Erreur", "Illisible ou refusée par V3X."],
 ];
-const LOT_STATE_OF_KIND = { published: "published", batch_ready: "ready", batch_review: "review", batch_simulated: "simulated", batch_duplicate: "duplicate", batch_ignored: "ignored", batch_error: "error" };
 
 // ---------- liste ----------
 
 function lotEntries(list, hits) {
   return list.map((e) => {
-    const st = e.error ? "error" : (e.last && LOT_STATE_OF_KIND[e.last.kind]) || "pending";
+    const st = e.error ? "error" : (e.last && PUB_STATE_OF_KIND[e.last.kind]) || "pending";
     const takable = st === "pending" || st === "ready" || st === "review" || st === "simulated";
+    const inClient = takable && !!e.inClient;
     const blocked = lotBlocked({ badName: e.badName, state: st });
     // Écartée par une étiquette ou sans nom de release : la raison remplace le
     // détail d'une release que le lot aurait prise ; une release déjà publiée
     // (ou présente) garde le sien. L'étiquette passe avant le nom, comme dans
     // D3X : renommer ne la rendrait pas au lot.
     let detail = e.error || (e.last && e.last.detail) || "";
+    if (inClient) return { ...e, state: "client", detail: clientDetail(e.inClient), checked: false, sendChecked: false, requests: (hits && hits[e.path]) || null };
     if (takable && e.skipped) detail = skipDetail(e.tags);
     else if (takable && blocked) detail = e.badName;
     return { ...e, state: st, detail, checked: takable && !e.skipped && !blocked, requests: (hits && hits[e.path]) || null };
   });
+}
+
+function clientDetail(name) {
+  return "seedée par " + name + " : elle se publie depuis Cross-seed";
+}
+
+function lotUnpark(e) {
+  if (e.inClient) {
+    e.state = "client";
+    e.detail = clientDetail(e.inClient);
+    e.checked = false;
+    e.sendChecked = false;
+    return;
+  }
+  e.state = "pending";
+  e.detail = offDetail(e);
+  e.checked = !lotOff(e);
 }
 
 // Lot lancé sur un disque rangé par une médiathèque (Ekhstaz, 04/11/26) : une
@@ -77,12 +97,12 @@ function lotOff(e) {
 // lotHasBox : la ligne a une case qu'on peut cocher (ni publiée, ni déjà
 // présente, ni en erreur, ni écartée).
 function lotHasBox(e) {
-  return !lotOff(e) && e.state !== "published" && e.state !== "duplicate" && e.state !== "error";
+  return e.state !== "client" && !lotOff(e) && e.state !== "published" && e.state !== "duplicate" && e.state !== "error";
 }
 
 // lotTakes : la release est cochée et « Lancer le lot » la prendrait.
 function lotTakes(e) {
-  return e.checked && !lotOff(e) && (e.state === "pending" || e.state === "ready" || e.state === "review" || e.state === "simulated");
+  return e.checked && e.state !== "client" && !lotOff(e) && (e.state === "pending" || e.state === "ready" || e.state === "review" || e.state === "simulated");
 }
 
 // Case du haut (Encrypted_Shards, 05/11/26) : les cases restent cochées d'un
@@ -94,6 +114,11 @@ function lotTakes(e) {
 // Une case de ligne coche toujours en plus, d'un onglet à l'autre.
 function lotCheckTab(on) {
   const show = showSkipped();
+  if (lot.tab === "client") {
+    for (const e of lot.entries) if (e.state === "client" && lotVisible(e, show)) e.sendChecked = on;
+    lotRender();
+    return;
+  }
   for (const e of lot.entries) {
     if (e.state === lot.tab) {
       if (lotVisible(e, show) && lotHasBox(e)) e.checked = on;
@@ -118,6 +143,7 @@ function lotTake(r) {
   lot.skipSet = new Set(lot.skipTags.map((t) => t.trim().toLowerCase()));
   lot.tagged = !!r.tagged;
   lot.tagsWarn = r.tagsWarn || "";
+  lot.clientsWarn = r.clientsWarn || "";
 }
 
 // skipDetail : la raison d'une release écartée, comme D3X l'écrit pendant un
@@ -147,8 +173,6 @@ async function lotList() {
   try {
     const r = await api("/ui/batch/list?source=" + lot.source + "&path=" + encodeURIComponent(dir));
     lot.dir = r.path;
-    lot.picked = false;
-    $("#b-from").classList.add("hidden");
     lotTake(r);
     lot.entries = lotEntries(r.entries);
     $("#b-fs").classList.add("hidden");
@@ -193,33 +217,6 @@ async function lotBrowse(path) {
   }
 }
 
-// Releases choisies dans « Pas sur V3X » : le lot les prend telles quelles.
-window.lotFromPaths = async (paths, source, hits) => {
-  if (lot.running) {
-    setView("batch");
-    return toast("Un lot tourne : attends sa fin ou arrête-le d'abord.", "bad");
-  }
-  try {
-    const r = await api("/ui/batch/entries", { paths, source });
-    lot.source = source;
-    lot.dir = "";
-    lot.picked = true;
-    $("#b-path").value = "";
-    $("#b-fs").classList.add("hidden");
-    lotTake(r);
-    lot.entries = lotEntries(r.entries, hits);
-    const from = $("#b-from");
-    from.textContent = lot.entries.length + " " + plural(lot.entries.length, "release choisie", "releases choisies") + " dans Cross-seed ▸ Pas sur V3X" + (source === "ssh" ? ", sur ta seedbox." : ".");
-    from.classList.remove("hidden");
-    lot.tab = "pending";
-    window.lotSources();
-    setView("batch");
-    lotRender();
-  } catch (e) {
-    if (e.message !== "session") toast(e.message, "bad");
-  }
-};
-
 // Ce PC ou la seedbox : changer de source vide la liste.
 window.lotSources = () => {
   if (lot.source === "ssh" && !(ui.state && ui.state.ssh && ui.state.ssh.ok)) lot.source = "local";
@@ -228,8 +225,6 @@ window.lotSources = () => {
     lot.source = id;
     lot.entries = [];
     lot.dir = "";
-    lot.picked = false;
-    $("#b-from").classList.add("hidden");
     $("#b-path").value = "";
     $("#b-fs").classList.add("hidden");
     window.lotSources();
@@ -275,6 +270,9 @@ function lotRender() {
   const warn = $("#b-tags-warn");
   warn.textContent = lot.tagsWarn;
   warn.classList.toggle("hidden", !lot.tagsWarn || !has);
+  const cwarn = $("#b-clients-warn");
+  cwarn.textContent = lot.clientsWarn;
+  cwarn.classList.toggle("hidden", !lot.clientsWarn || !has);
   const tabs = $("#b-tabs");
   tabs.replaceChildren();
   for (const [id, label, help] of LOT_TABS) {
@@ -295,17 +293,22 @@ function lotRender() {
   const help = LOT_TABS.find((t) => t[0] === lot.tab);
   empty.textContent = list.length ? "" : "Rien ici. " + (help ? help[2] : "");
   empty.classList.toggle("hidden", list.length > 0);
-  const checkable = list.filter(lotHasBox);
+  const isClientTab = lot.tab === "client";
+  const checkable = isClientTab ? list : list.filter(lotHasBox);
   // Cochée quand le lot prendrait exactement cet onglet : toutes ses releases,
   // et aucune d'un autre onglet (voir lotCheckTab).
   const elsewhere = lot.entries.some((e) => e.state !== lot.tab && lotTakes(e));
-  $("#b-all").checked = checkable.length > 0 && checkable.every((e) => e.checked) && !elsewhere;
+  $("#b-all").checked = checkable.length > 0 && (isClientTab ? checkable.every((e) => e.sendChecked) : checkable.every((e) => e.checked) && !elsewhere);
   $("#b-all").disabled = lot.running || checkable.length === 0;
   // Pendant un lot, ses options et le choix du dossier sont figés : un
   // « Lister » serait défait au prochain suivi du lot.
   for (const id of ["#b-sim", "#b-video", "#b-fixname", "#b-waitcheck", "#b-seedlater", "#b-links", "#b-cap", "#b-max", "#b-maxgib", "#b-list", "#b-browse", "#b-path"]) {
     $(id).disabled = lot.running;
   }
+  const sendable = isClientTab ? list.filter((e) => e.sendChecked) : [];
+  $("#b-send-line").classList.toggle("hidden", !isClientTab || list.length === 0);
+  $("#b-send").textContent = "Envoyer vers Cross-seed (" + sendable.length + ")";
+  $("#b-send").disabled = sendable.length === 0;
   const resettable = lotResettable();
   $("#b-reset-line").classList.toggle("hidden", lot.running || resettable.length === 0);
   $("#b-reset").textContent = "Tout remettre en attente (" + resettable.length + ")";
@@ -352,7 +355,7 @@ function lotSortHeads() {
 // release illisible (son erreur vient de la lecture du dossier : « Lister »
 // la relit), ni une écartée par une étiquette ou sans nom de release.
 function lotRetryOK(e) {
-  return e.state === "error" && !e.error && !lotOff(e);
+  return e.state === "error" && !e.error && !lotOff(e) && !e.inClient;
 }
 
 function lotRetryable() {
@@ -365,10 +368,15 @@ function lotRetryable() {
 // Une release illisible le reste : son erreur vient de la lecture du dossier.
 // « Déjà présent » aussi (CoprinusComatus, 23/10/26 : 15 releases rangées là
 // par erreur, sans moyen de les relancer).
+function lotSendClient(rows) {
+  if (!rows.length) return;
+  window.crossSeedPick(rows.map((e) => e.path), lot.source);
+}
+
 function lotResettable() {
   if (!["ready", "review", "simulated", "ignored", "error", "duplicate"].includes(lot.tab)) return [];
   const show = showSkipped();
-  return lot.entries.filter((e) => e.state === lot.tab && !e.error && lotVisible(e, show));
+  return lot.entries.filter((e) => e.state === lot.tab && e.state !== "client" && !e.error && lotVisible(e, show));
 }
 
 // La page d'abord, d'un coup, puis le journal release par release : avec des
@@ -378,12 +386,8 @@ function lotResettable() {
 // l'état de chaque release dans le journal au départ du lot.
 async function lotReset() {
   const list = lotResettable();
-  for (const e of list) {
-    e.state = "pending";
-    e.detail = offDetail(e);
-    e.checked = !lotOff(e);
-  }
-  lot.tab = "pending";
+  for (const e of list) lotUnpark(e);
+  lot.tab = list.length && list.every((e) => e.state === "client") ? "client" : "pending";
   lotRender();
   toast(list.length + " " + plural(list.length, "release remise", "releases remises") + " en attente.", "ok");
   const source = lot.source;
@@ -407,7 +411,14 @@ function lotRow(e) {
     tr.title = e.badName;
   }
   const td = el("td", "c-check");
-  if (e.state !== "published" && e.state !== "duplicate" && e.state !== "error") {
+  if (e.state === "client") {
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = !!e.sendChecked;
+    cb.setAttribute("aria-label", "Envoyer " + e.name + " vers Cross-seed");
+    cb.addEventListener("change", () => { e.sendChecked = cb.checked; lotRender(); });
+    td.append(cb);
+  } else if (e.state !== "published" && e.state !== "duplicate" && e.state !== "error") {
     const cb = el("input");
     cb.type = "checkbox";
     cb.checked = e.checked && !off;
@@ -452,7 +463,7 @@ function lotRow(e) {
   }
   const st = el("td");
   const label = (LOT_TABS.find((t) => t[0] === e.state) || [e.state, e.state])[1];
-  const kind = { ready: "add", review: "warn", simulated: "add", published: "ok", duplicate: "ok", error: "bad" }[e.state] || "";
+  const kind = PUB_STATE_KIND[e.state] || "";
   st.append(el("span", "pill " + kind, e.path === lot.current ? "En cours…" : label));
   if (e.detail) st.append(el("div", "sub", e.detail));
   tr.append(st);
@@ -467,6 +478,13 @@ function lotRow(e) {
     r.disabled = lot.running;
     r.addEventListener("click", () => { setView("publish"); choose(e.path, lot.source, { fromLot: true }); });
     box.append(r);
+  }
+  if (e.state === "client") {
+    const sd = el("button", "btn small primary", "Envoyer vers Cross-seed");
+    sd.type = "button";
+    sd.title = "Ouvrir Cross-seed ▸ Pas sur V3X avec cette release cochée";
+    sd.addEventListener("click", () => lotSendClient([e]));
+    box.append(sd);
   }
   if (lotRetryOK(e)) {
     const rt = el("button", "btn small", "Réessayer");
@@ -538,9 +556,7 @@ async function decide(e, state, detail) {
 
 async function lotIgnore(e) {
   if (e.state === "ignored") {
-    e.state = "pending";
-    e.detail = offDetail(e);
-    e.checked = !lotOff(e);
+    lotUnpark(e);
     try { await api("/ui/batch/decision", { path: e.path, source: lot.source, name: e.name, kind: "batch_unignored", detail: "" }); } catch (err) { /* rien */ }
     lotRender();
     return;
@@ -644,7 +660,7 @@ async function lotStop() {
 
 // applyRun reporte l'état du lot de D3X sur la liste de la page. Une page
 // rouverte sans liste reprend le dossier du lot ; une liste déjà préparée (ou
-// choisie dans Cross-seed) est gardée, le lot n'y met que ses états.
+// préparée par la page) est gardée, le lot n'y met que ses états.
 function applyRun(run) {
   if (!run) {
     // D3X redémarré en plein lot : plus rien ne tourne, la page rend la main.
@@ -661,9 +677,25 @@ function applyRun(run) {
     return;
   }
   const active = run.state === "running" || run.state === "paused" || run.state === "stopping";
+  const foreign = !!(run.options && run.options.clientTorrent);
+  const from = $("#b-from");
+  from.textContent = "Un crible lancé depuis Cross-seed tourne : le Lot reprend la main à sa fin.";
+  from.classList.toggle("hidden", !(foreign && active));
+  if (foreign) {
+    const wasMine = lot.running;
+    if (wasMine) {
+      lot.running = false;
+      lot.current = "";
+      lotRender();
+      lotProgress("", "");
+    }
+    lot.seen = "";
+    if (wasMine) lotRefresh();
+    return;
+  }
   const ending = !!lot.seen && lot.seen !== "done" && run.state === "done";
   let adopted = false;
-  if (active && lot.dir !== run.dir && !lot.picked) {
+  if (active && lot.dir !== run.dir) {
     lot.dir = run.dir;
     lot.source = run.source;
     $("#b-path").value = run.dir || "";
@@ -681,9 +713,9 @@ function applyRun(run) {
   // remise en attente, autre dossier listé), le suivi ne la réécrit plus.
   if (active || ending) {
     // Les releases du lot inconnues de la page n'y entrent que si la liste
-    // est celle du lot ; une liste choisie dans Cross-seed ou un autre
+    // est celle du lot ; un autre
     // dossier ne reçoit rien d'étranger.
-    const ours = adopted || (run.dir === lot.dir && !lot.picked);
+    const ours = adopted || (run.dir === lot.dir);
     const byPath = new Map(lot.entries.map((e) => [e.path, e]));
     for (const re of run.entries) {
       let e = byPath.get(re.path);
@@ -722,6 +754,13 @@ function applyRun(run) {
 function overlayEntry(e, re, active) {
   e.state = re.state;
   e.detail = re.detail || "";
+  e.inClient = re.inClient || "";
+  const ct = !!(lot.lastRun && lot.lastRun.options && lot.lastRun.options.clientTorrent);
+  if (e.inClient && !ct && (e.state === "pending" || e.state === "ready" || e.state === "review" || e.state === "simulated")) {
+    e.state = "client";
+    e.detail = clientDetail(e.inClient);
+  }
+  e.sendChecked = e.state === "client" && !!e.sendChecked;
   e.job = re.job || e.job;
   e.last = re.last || e.last;
   e.active = !!re.active;
@@ -737,7 +776,7 @@ function overlayEntry(e, re, active) {
 
 // Dossier d'un lot repris par une page rouverte : relu en entier, puis le
 // dernier état du lot posé dessus. Si l'utilisateur a listé un autre dossier
-// (ou choisi dans Cross-seed) entre-temps, la réponse est jetée ; illisible,
+// entre-temps, la réponse est jetée ; illisible,
 // la liste du lot seul reste.
 async function lotAdoptFolder(dir, source) {
   let r;
@@ -746,7 +785,7 @@ async function lotAdoptFolder(dir, source) {
   } catch (e) {
     return; // la liste du lot seul reste (session perdue : api() le dit déjà)
   }
-  if (lot.dir !== dir || lot.picked) return;
+  if (lot.dir !== dir) return;
   const run = lot.lastRun;
   const active = !!run && (run.state === "running" || run.state === "paused" || run.state === "stopping");
   lotTake(r);
@@ -814,7 +853,7 @@ window.batchShow = async (on) => {
   lotBar();
   if (!on) return;
   if (!pub.ctx) loadCtx();
-  if (!$("#b-path").value && !lot.picked) {
+  if (!$("#b-path").value) {
     try { const s = await api("/ui/state"); $("#b-path").value = s.lastDir || ""; } catch (e) { /* rien */ }
   }
   lotRefresh();
@@ -825,23 +864,21 @@ window.batchShow = async (on) => {
 // « Revoir » et publiée dans Publier restait « À revoir » (Ekhstaz, 21/10/26).
 // Les cases cochées et l'onglet ouvert sont gardés.
 async function lotRefresh() {
-  if (lot.running || !lot.entries.length || (!lot.picked && !lot.dir)) return;
+  if (lot.running || !lot.entries.length || !lot.dir) return;
   const before = new Map(lot.entries.map((e) => [e.path, e]));
   const hits = {};
   for (const e of lot.entries) if (e.requests) hits[e.path] = e.requests;
   // La liste relue ne vaut que pour celle d'où elle part : un autre dossier
   // listé (ou d'autres releases choisies) entre-temps, la réponse est jetée,
   // comme dans lotAdoptFolder.
-  const { dir, picked, source, entries } = lot;
+  const { dir, source, entries } = lot;
   try {
-    const r = picked
-      ? await api("/ui/batch/entries", { paths: entries.map((e) => e.path), source })
-      : await api("/ui/batch/list?source=" + source + "&path=" + encodeURIComponent(dir));
-    if (lot.running || lot.dir !== dir || lot.picked !== picked || lot.source !== source || lot.entries !== entries) return;
+    const r = await api("/ui/batch/list?source=" + source + "&path=" + encodeURIComponent(dir));
+    if (lot.running || lot.dir !== dir || lot.source !== source || lot.entries !== entries) return;
     lotTake(r);
     lot.entries = lotEntries(r.entries, hits).map((e) => {
       const old = before.get(e.path);
-      return old && old.state === e.state ? { ...e, checked: old.checked && !lotOff(e) } : e;
+      return old && old.state === e.state ? { ...e, checked: old.checked && !lotOff(e), sendChecked: e.state === "client" && !!old.sendChecked } : e;
     });
     lotRender();
   } catch (e) {
@@ -874,6 +911,7 @@ function bindBatch() {
     lotRender();
   });
   $("#b-reset").addEventListener("click", lotReset);
+  $("#b-send").addEventListener("click", () => lotSendClient(lot.entries.filter((e) => e.state === "client" && e.sendChecked)));
   $("#b-retry").addEventListener("click", (ev) => lotRetry(ev));
   $("#b-all").addEventListener("change", (ev) => lotCheckTab(ev.target.checked));
   for (const b of document.querySelectorAll("#b-wrap .th-sort")) b.addEventListener("click", () => lotSortBy(b.dataset.sort));

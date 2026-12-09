@@ -139,6 +139,23 @@ func (e *Engine) Start(spec Spec) (*Run, error) {
 			return nil, err
 		}
 	}
+	// Le lot est fait pour les dossiers qu'aucun client ne seede (il les hache) :
+	// ceux qu'un client seede se publient depuis Cross-seed, qui reprend son
+	// .torrent. Un client illisible arrête tout : le lot ne hache pas ce qu'il
+	// ne peut écarter. Cross-seed lui-même ne relit rien.
+	var seeded map[string]string
+	if !spec.Options.ClientTorrent {
+		paths := make([]string, len(list))
+		for i, x := range list {
+			paths[i] = x.Path
+		}
+		sctx, scancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		seeded, err = e.deps.Seeded(sctx, src, paths)
+		scancel()
+		if err != nil {
+			return nil, err
+		}
+	}
 	r := &Run{Dir: spec.Dir, Source: spec.Source, Options: spec.Options, State: StRunning, Retry: spec.Retry, StartedAt: time.Now()}
 	for _, x := range list {
 		en := &Entry{Entry: x, State: "pending", Tags: tags[x.Path]}
@@ -163,8 +180,28 @@ func (e *Engine) Start(spec Spec) (*Run, error) {
 				en.State = "ready"
 			}
 		}
+		// Cross-seed : le doublon se cherche avant tout réemploi du .torrent
+		// d'un client, il fait foi et ne coûte presque rien : une release
+		// déjà présente, vue seedée ou en erreur (hors lecture du dossier)
+		// repart du début, pour que le crible la refasse. Une fiche gardée
+		// (« Prête ») reste prête ; publiée ou ignorée, inchangée.
+		if spec.Options.ClientTorrent && x.Error == "" && (en.State == "error" || en.State == "duplicate" || en.State == "client") {
+			en.State, en.Detail = "pending", ""
+			if _, ok := e.deps.Prepared(src.Key(x.Path)); ok {
+				en.State = "ready"
+			}
+		}
 		if x.Error != "" {
 			en.State, en.Detail = "error", x.Error
+		}
+		// Seedée par un client : la release garde sa place dans la liste, mais
+		// le lot ne la prend pas et n'écrit rien au journal (Cross-seed la
+		// publie). Déjà publiée, présente, ignorée ou illisible : inchangée.
+		if c := seeded[x.Path]; c != "" {
+			en.InClient = c
+			if takable(en.State) {
+				en.State, en.Detail = "client", "seedée par "+c+" : elle se publie depuis Cross-seed"
+			}
 		}
 		// Pas de nom de release (Ekhstaz, 04/11/26) : relu ici sur le disque,
 		// quoi qu'envoie la page. La release garde son état, grisée, et le lot
@@ -193,7 +230,7 @@ func (e *Engine) Start(spec Spec) (*Run, error) {
 		return nil, ErrRunning
 	}
 	for _, en := range r.Entries {
-		if todo(en) {
+		if todo(en) || clientCheck(en) {
 			r.Total++
 		}
 	}
@@ -333,6 +370,16 @@ func (e *Engine) loop(l *lot) {
 		}()
 	}
 	for _, en := range r.Entries {
+		if clientCheck(en) {
+			if l.stopped() {
+				break
+			}
+			e.set(func(r *Run) { r.Current = en.Path })
+			e.progress(fmt.Sprintf("Lot : %d / %d", r.Done+1, r.Total), en.Name)
+			e.checkClientDuplicate(l, en)
+			e.set(func(r *Run) { r.Done++ })
+			continue
+		}
 		if !todo(en) {
 			continue
 		}
@@ -402,4 +449,25 @@ func (e *Engine) processSafe(l *lot, en *Entry) {
 		l.job = ""
 	}()
 	e.process(l, en)
+}
+
+// clientCheck : une release seedée par un client, que le lot ne hache pas mais
+// dont il cherche le doublon (checkClientDuplicate).
+func clientCheck(en *Entry) bool { return en.State == "client" && !en.Skipped && !badName(en) }
+
+// checkClientDuplicate : la signature d'une release seedée ne demande que la
+// liste de ses fichiers, jamais de hachage. Déjà sur V3X, elle passe à
+// « Déjà présent » (journal compris) au lieu de « Dans ton client » ; sinon,
+// ou si la recherche échoue, elle reste « client » et rien n'est écrit.
+func (e *Engine) checkClientDuplicate(l *lot, en *Entry) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("lot : panique sur %s : %v", en.Name, p)
+		}
+	}()
+	dup, err := e.deps.PubDuplicate(l.site, l.src, en.Path)
+	if err != nil || dup == nil {
+		return
+	}
+	e.decide(l.src, en, "duplicate", dupText(dup), dup.ID)
 }

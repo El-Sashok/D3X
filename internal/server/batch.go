@@ -12,6 +12,7 @@ import (
 	"github.com/V3x0rV3x/D3X/internal/crossseed"
 	"github.com/V3x0rV3x/D3X/internal/journal"
 	"github.com/V3x0rV3x/D3X/internal/mediainfo"
+	"github.com/V3x0rV3x/D3X/internal/publish"
 	"github.com/V3x0rV3x/D3X/internal/releases"
 	"github.com/V3x0rV3x/D3X/internal/source"
 )
@@ -28,6 +29,8 @@ type batchEntry struct {
 	// Skipped : l'une d'elles est à ne jamais publier (Réglages ▸ Ajouts).
 	Tags    []string `json:"tags,omitempty"`
 	Skipped bool     `json:"skipped,omitempty"`
+	// InClient : le client qui seede déjà la release (elle se publie depuis Cross-seed).
+	InClient string `json:"inClient,omitempty"`
 }
 
 // clientLists : la liste de chaque client, tous en même temps (au plus le
@@ -80,10 +83,70 @@ func tagsUnread(down []crossseed.Down) error {
 	return errors.New("Étiquettes à ne jamais publier : les clients " + downNames(down) + " ne répondent pas, le lot ne part pas tant qu'on ne peut pas lire leurs étiquettes")
 }
 
+// clientsWarn : ce que la liste du Lot dit d'un client qu'elle n'a pas pu lire
+// pour savoir quelles releases il seede ; le lot ne partira pas sans lui.
+func clientsWarn(down []crossseed.Down) string {
+	if len(down) == 0 {
+		return ""
+	}
+	if len(down) == 1 {
+		return "Client " + downNames(down) + " injoignable : on ne sait pas quelles releases il seede, le lot ne partira pas sans lui."
+	}
+	return "Clients " + downNames(down) + " injoignables : on ne sait pas quelles releases ils seedent, le lot ne partira pas sans eux."
+}
+
+// clientsUnread : le refus de démarrer un lot quand un client n'a pas pu être
+// lu : le lot hache ce qu'aucun client ne seede, il ne peut pas l'écarter sans
+// connaître ce que ce client seede.
+func clientsUnread(down []crossseed.Down) error {
+	if len(down) == 1 {
+		return errors.New("Le client " + downNames(down) + " ne répond pas : le lot ne part pas tant qu'on ne peut pas savoir quelles releases il seede (le lot ne hache que les dossiers qu'aucun client ne seede)")
+	}
+	return errors.New("Les clients " + downNames(down) + " ne répondent pas : le lot ne part pas tant qu'on ne peut pas savoir quelles releases ils seedent (le lot ne hache que les dossiers qu'aucun client ne seede)")
+}
+
 // lotTags : les étiquettes des torrents qui couvrent chaque chemin, la
 // correspondance de dossiers devinée pour les clients sans règle (comme Publier).
 func lotTags(src source.Source, paths []string, lists []crossseed.Listed) map[string][]string {
 	return crossseed.TagsOf(paths, crossseed.GuessRules(lists, paths, src.Dir))
+}
+
+// lotClients : ce que la lecture des clients rend à la liste du Lot.
+type lotClients struct {
+	lists  []crossseed.Listed
+	warn   string
+	cwarn  string
+	tagged bool
+}
+
+// clientsGrace : le temps laissé, après le délai de lecture des clients, à
+// une lecture qui n'a pas rendu la main (un client qui ignore l'annulation).
+const clientsGrace = 2 * time.Second
+
+// awaitClients attend la lecture des clients au plus jusqu'au délai de lctx
+// (plus grace) : une lecture qui ne rend pas la main ne retient pas la liste,
+// les clients sont alors dits non lus (unread).
+func awaitClients(lctx context.Context, cc <-chan lotClients, grace time.Duration, unread func() lotClients) lotClients {
+	select {
+	case c := <-cc:
+		return c
+	case <-lctx.Done():
+	}
+	select {
+	case c := <-cc:
+		return c
+	case <-time.After(grace):
+		return unread()
+	}
+}
+
+// unreadClients : tous les clients réglés, non lus.
+func (s *Server) unreadClients() lotClients {
+	targets, down := s.targets()
+	for _, t := range targets {
+		down = append(down, crossseed.Down{ID: t.ID, Name: t.Name, Error: "délai dépassé"})
+	}
+	return lotClients{warn: tagsWarn(down), cwarn: clientsWarn(down)}
 }
 
 // lotEntries : les releases pour la page, chacune avec sa dernière décision,
@@ -91,48 +154,41 @@ func lotTags(src source.Source, paths []string, lists []crossseed.Listed) map[st
 // jamais publier. Les clients sont lus pendant la lecture du dossier (list),
 // qui peut prendre des minutes par SSH. Rend la réponse sans « path ».
 func (s *Server) lotEntries(ctx context.Context, src source.Source, list func() ([]releases.Entry, error)) (map[string]interface{}, error) {
-	type clients struct {
-		lists  []crossseed.Listed
-		warn   string
-		tagged bool
-	}
 	s.mu.Lock()
 	skip := s.cfg.SkipTagSet()
 	skipList := append([]string{}, s.cfg.SkipTags...)
 	s.mu.Unlock()
 	// Les clients, pendant la lecture du dossier ; 45 s au plus : un client qui
-	// ne répond pas est dit (« Étiquettes … non lues »), la page n'attend pas,
-	// et le démarrage du lot relit les étiquettes avec son propre délai. Sans
-	// étiquette à ne jamais publier, aucun client n'est lu : ni colonne ni
-	// avertissement, comme avant la 1.1.50.
-	cc := make(chan clients, 1)
-	if len(skip) == 0 {
-		cc <- clients{}
-	} else {
-		lctx, lcancel := context.WithTimeout(ctx, 45*time.Second)
-		defer lcancel()
-		go func() {
-			l, down, tg := s.clientLists(lctx)
-			cc <- clients{l, tagsWarn(down), tg}
-		}()
-	}
+	// ne répond pas est dit (clientsWarn, et tagsWarn quand des étiquettes sont
+	// à ne jamais publier), la page n'attend pas, et le démarrage du lot relit
+	// les clients avec son propre délai. Les étiquettes (colonne, tagged,
+	// tagsWarn) ne se montrent que si une étiquette à ne jamais publier est
+	// réglée, comme avant la 1.1.50.
+	cc := make(chan lotClients, 1)
+	lctx, lcancel := context.WithTimeout(ctx, 45*time.Second)
+	defer lcancel()
+	go func() {
+		l, down, tg := s.clientLists(lctx)
+		cc <- lotClients{l, tagsWarn(down), clientsWarn(down), tg}
+	}()
 	entries, err := list()
 	if err != nil {
 		return nil, err
 	}
-	c := <-cc
+	c := awaitClients(lctx, cc, clientsGrace, s.unreadClients)
 	paths := make([]string, len(entries))
 	for i, e := range entries {
 		paths[i] = e.Path
 	}
 	var tags map[string][]string
-	if c.tagged {
+	if c.tagged && len(skip) > 0 {
 		tags = lotTags(src, paths, c.lists)
 	}
+	seeded := crossseed.SeededBy(c.lists, paths, src.Dir, func(d string) []string { return src.Names(ctx, d) }, func(h string) bool { return publish.OnMachine(src, h) })
 	last := journal.LastByPath()
 	out := make([]batchEntry, 0, len(entries))
 	for _, e := range entries {
-		be := batchEntry{Entry: e, Tags: tags[e.Path]}
+		be := batchEntry{Entry: e, Tags: tags[e.Path], InClient: seeded[e.Path]}
 		be.Skipped = batch.SkippedBy(be.Tags, skip) != ""
 		if ev, ok := last[src.Key(e.Path)]; ok {
 			ev := ev
@@ -140,7 +196,11 @@ func (s *Server) lotEntries(ctx context.Context, src source.Source, list func() 
 		}
 		out = append(out, be)
 	}
-	return map[string]interface{}{"entries": out, "skipTags": skipList, "tagged": c.tagged, "tagsWarn": c.warn}, nil
+	tagged, warn := c.tagged && len(skip) > 0, c.warn
+	if len(skip) == 0 {
+		warn = ""
+	}
+	return map[string]interface{}{"entries": out, "skipTags": skipList, "tagged": tagged, "tagsWarn": warn, "clientsWarn": c.cwarn}, nil
 }
 
 func (s *Server) routesBatch() {

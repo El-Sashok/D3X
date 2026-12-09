@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/V3x0rV3x/D3X/internal/batch"
+	"github.com/V3x0rV3x/D3X/internal/crossseed"
 	"github.com/V3x0rV3x/D3X/internal/journal"
 	"github.com/V3x0rV3x/D3X/internal/mediainfo"
 	"github.com/V3x0rV3x/D3X/internal/musicbrainz"
@@ -52,13 +53,26 @@ func (d batchDeps) Tags(ctx context.Context, src source.Source, paths []string) 
 	}
 	return lotTags(src, paths, lists), nil
 }
+
+// Seeded : un client injoignable est retenté (clientLists) ; s'il ne répond
+// toujours pas, le lot ne part pas (clientsUnread).
+func (d batchDeps) Seeded(ctx context.Context, src source.Source, paths []string) (map[string]string, error) {
+	lists, down, _ := d.s.clientLists(ctx)
+	if len(down) > 0 {
+		return nil, clientsUnread(down)
+	}
+	return crossseed.SeededBy(lists, paths, src.Dir, func(d string) []string { return src.Names(ctx, d) }, func(h string) bool { return publish.OnMachine(src, h) }), nil
+}
 func (d batchDeps) SkipTags() map[string]bool {
 	d.s.mu.Lock()
 	defer d.s.mu.Unlock()
 	return d.s.cfg.SkipTagSet()
 }
 
-func (d batchDeps) PubStart(ctx context.Context, src source.Source, path string) (*publish.Job, error) {
+func (d batchDeps) PubStart(ctx context.Context, src source.Source, path string, clientOnly bool) (*publish.Job, error) {
+	if clientOnly {
+		return d.s.pub.StartClient(ctx, src, path)
+	}
 	return d.s.pub.StartCtx(ctx, src, path)
 }
 func (d batchDeps) PubDuplicate(ctx context.Context, src source.Source, path string) (*v3x.Match, error) {

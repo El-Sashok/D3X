@@ -15,7 +15,7 @@ const TABS = [
   { id: "todo", label: "À ajouter", statuses: ["add", "queued", "checking", "failed"], selectable: true, empty: "Rien à ajouter : tout ce que V3X a en commun avec ton client y est déjà." },
   { id: "done", label: "Déjà en seed pour V3X", statuses: ["seeding", "in_client", "on_v3x"], empty: "Aucun torrent V3X dans ce client pour l'instant." },
   { id: "renamed", label: "Noms différents", statuses: ["renamed"], selectable: true, empty: "", note: "Mêmes fichiers que sur V3X, sous d'autres noms. D3X ajoute la release V3X à l'arrêt, donne à ses fichiers les noms de ta copie dans le client, puis vérifie : elle ne démarre qu'à 100 %. Rien n'est créé, déplacé ni renommé sur ton disque." },
-  { id: "none", label: "Pas sur V3X", statuses: ["none"], selectable: true, empty: "", note: "Ces releases n'existent pas sur V3X : de bonnes candidates à un upload. « Publier » ouvre la fiche d'une release ; coches-en plusieurs pour les passer au crible du Lot." },
+  { id: "none", label: "Pas sur V3X", statuses: ["none"], selectable: true, empty: "", note: "Ces releases n'existent pas sur V3X : de bonnes candidates à un upload. « Publier » ouvre la fiche d'une release ; coches-en plusieurs et « Passer au crible » les examine avec le .torrent de ton client, sans rien hacher, en simulation d'abord." },
   { id: "same", label: "Même vidéo", statuses: ["same_video"], selectable: true, empty: "", note: "La vidéo de ta copie est sur V3X à l'octet près, sous une autre forme (autre nom, .nfo en plus ou en moins, dossier au lieu d'un fichier seul). D3X pose la release V3X sur ta copie, à l'arrêt, et la fait vérifier : elle ne démarre que si tout est identique. S'il ne lui manque que de petits fichiers annexes (.nfo, sous-titres), le client les télécharge, puis seede. Aucun fichier de ta copie n'est déplacé ni remplacé." },
   { id: "other", label: "Autres", statuses: ["gone_v3x", "partial", "error", "removed", "missing", "same_video_no"], empty: "" },
 ];
@@ -39,6 +39,23 @@ const STATUS = {
   removed: ["Retiré du client", ""],
 };
 
+// Vocabulaire des états de publication, partagé avec la page Lot (batch.js).
+const PUB_STATES = [
+  ["pending", "En attente"],
+  ["ready", "Prête"],
+  ["review", "À vérifier"],
+  ["simulated", "Simulée"],
+  ["published", "Publiée"],
+  ["duplicate", "Déjà sur V3X"],
+  ["client", "Dans ton client"],
+  ["ignored", "Ignorée"],
+  ["error", "Erreur"],
+];
+const PUB_STATE_OF_KIND = { published: "published", batch_ready: "ready", batch_review: "review", batch_simulated: "simulated", batch_duplicate: "duplicate", batch_ignored: "ignored", batch_error: "error" };
+const PUB_STATE_KIND = { ready: "add", review: "warn", simulated: "add", published: "ok", duplicate: "ok", client: "ok", error: "bad" };
+const PUB_CHIPS = ["", "pending", "ready", "review", "simulated", "published", "duplicate", "error", "ignored"];
+const pubLabel = (id) => (PUB_STATES.find((t) => t[0] === id) || [id, id])[1];
+
 const PAGE = 400;
 const UUID = /^[0-9a-f-]{36}$/i;
 
@@ -55,7 +72,16 @@ const ui = {
   tab: "todo",
   shown: PAGE,
   selected: new Set(),
-  picked: new Set(), // « Pas sur V3X » : releases choisies pour Publier ou Lot
+  picked: new Set(), // « Pas sur V3X » : releases choisies pour Publier ou le crible
+  pubs: {}, // état de publication (journal du Lot) par ligne « Pas sur V3X » : { state, detail }
+  pubSig: "",
+  pubPaths: new Map(), // ligne « Pas sur V3X » -> { path normalisé, source }, lu au dernier relevé du journal
+  pubFailed: false,
+  pubFilter: "", // puce « Pas sur V3X » : état affiché, vide = toutes
+  visible: new Set(), // lignes « Pas sur V3X » affichées (filtres compris)
+  crible: null, // dernier état du lot de crible (options.clientTorrent) vu par la page
+  cribleSig: "",
+  cribleTimer: null,
   reqs: {}, // demandes ouvertes de V3X par ligne « Pas sur V3X »
   reqSig: "", // releases pour lesquelles ces données ont été lues
   pols: {}, // team au réupload interdit ou sur accord, par ligne « Pas sur V3X »
@@ -116,7 +142,11 @@ async function api(path, body) {
     $("#session").classList.remove("hidden");
     throw new Error("session");
   }
-  if (!r.ok) throw new Error(data.error || "erreur " + r.status);
+  if (!r.ok) {
+    const err = new Error(data.error || "erreur " + r.status);
+    err.status = r.status;
+    throw err;
+  }
   return data;
 }
 
@@ -1082,6 +1112,7 @@ async function loadRows() {
     };
     const none = sig("none");
     const add = sig("add");
+    if (ui.pubSig !== none && none) refreshPubs(none);
     if (ui.reqSig !== none && none) loadRequests(none);
     if (ui.polSig !== none && none) loadPolicies(none);
     if (ui.relSig !== add && add) loadRelays(add);
@@ -1180,11 +1211,11 @@ function setAllTrackers(hidden) {
 
 function trackersChanged() {
   try { localStorage.setItem("d3x-hidden-trackers", JSON.stringify([...ui.hiddenTrackers])); } catch (e) { /* rien */ }
-  // Comme le filtre texte : ce qui est caché ne reste pas coché.
+  // Comme le filtre texte : ce qui est caché ne reste pas coché. Le choix de
+  // « Pas sur V3X » est gardé, seul ce qui est affiché part en action.
   for (const r of ui.rows) {
     if (filterMatch(r)) continue;
     ui.selected.delete(r.key);
-    ui.picked.delete(r.key);
   }
   ui.shown = PAGE;
   renderRows();
@@ -1431,6 +1462,55 @@ function detagBlocked(r) {
   return !!(p && p.detag && (p.policy === "forbidden" || p.policy === "banned"));
 }
 
+function normPath(p) {
+  return String(p || "").replace(/\/{2,}/g, "/").replace(/(.)\/+$/, "$1");
+}
+
+window.crossSeedPick = async (paths, source) => {
+  setView("cross");
+  try {
+    if (!ui.rows.length) await loadRows();
+    const want = new Set(paths.map(normPath));
+    const found = (list) => list.filter((x) => x.source === source && want.has(normPath(x.path)));
+    const none = ui.rows.filter((r) => tabOfRow(r).id === "none");
+    const hit = found((await localPaths(none)).ok);
+    const left = new Set(want);
+    for (const x of hit) left.delete(normPath(x.path));
+    const elsewhere = new Map();
+    if (left.size) {
+      const others = ui.rows.filter((r) => r.path && tabOfRow(r).id !== "none");
+      for (const x of found((await localPaths(others)).ok)) {
+        if (!left.delete(normPath(x.path))) continue;
+        const id = tabOfRow(x.row).id;
+        elsewhere.set(id, (elsewhere.get(id) || 0) + 1);
+      }
+    }
+    ui.tab = "none";
+    ui.pubFilter = "";
+    ui.filter = "";
+    $("#f-text").value = "";
+    ui.hiddenTrackers.clear();
+    if (hit.some((x) => ignorable(x.row) && ignoredSet().has(x.row.key))) ui.showIgnored = true;
+    const refused = hit.filter((x) => detagBlocked(x.row));
+    ui.shown = PAGE;
+    ui.picked = new Set(hit.filter((x) => !detagBlocked(x.row)).map((x) => x.row.key));
+    renderRows();
+    renderSelection();
+    const n = ui.picked.size;
+    let msg = n + " " + plural(n, "release cochée", "releases cochées") + " dans Pas sur V3X.";
+    for (const [id, k] of elsewhere) {
+      const t = TABS.find((x) => x.id === id);
+      msg += " " + k + " " + (id === "done" ? "déjà sur V3X : " : "ailleurs : ") + "onglet " + t.label + ".";
+    }
+    if (refused.length) msg += " " + refused.length + " " + plural(refused.length, "laissée", "laissées") + " de côté : V3X refuserait la copie sans tag d'une team qui interdit le réupload.";
+    const miss = left.size;
+    if (miss > 0) msg += " " + miss + " " + plural(miss, "absente", "absentes") + " de la dernière analyse : « Analyser à nouveau » " + plural(miss, "l'y", "les y") + " amène.";
+    toast(msg, miss > 0 || elsewhere.size ? "bad" : "ok");
+  } catch (e) {
+    if (e.message !== "session") toast(e.message, "bad");
+  }
+};
+
 function detagText(r) {
   const p = ui.pols[r.key];
   return "Copie sans tag d'une release de " + p.team + (p.policy === "banned" ? ", groupe refusé sur V3X" : ", qui interdit le réupload") + " : D3X ne la publie pas.";
@@ -1450,13 +1530,134 @@ async function publishRow(r, btn) {
   }
 }
 
-async function lotPicked() {
-  const all = ui.rows.filter((r) => ui.picked.has(r.key));
+function pubStateOf(r) {
+  if (r.own) return "published";
+  const p = ui.pubs[r.key];
+  return p ? p.state : "pending";
+}
+
+let pubBusy = false;
+let pubAgain = "";
+
+// États de publication des releases « Pas sur V3X » : le journal du Lot, lu
+// par chemin, une requête par source. Relu une fois l'analyse affichée et à la
+// fin d'un crible ; pendant un crible, applyRunPubs suit les états du lot.
+async function refreshPubs(sig) {
+  if (pubBusy) {
+    pubAgain = sig || ui.pubSig || "again";
+    return;
+  }
+  pubBusy = true;
+  try {
+    const rows = ui.rows.filter((r) => r.status === "none" && r.path && !r.own);
+    if (rows.length) {
+      const { ok } = await localPaths(rows);
+      const by = {};
+      const paths = new Map();
+      for (const x of ok) {
+        (by[x.source] = by[x.source] || []).push(x);
+        paths.set(x.row.key, { path: normPath(x.path), source: x.source });
+      }
+      const pubs = {};
+      for (const [source, list] of Object.entries(by)) {
+        const r = await api("/ui/batch/entries", { paths: list.map((x) => x.path), source });
+        const byPath = new Map((r.entries || []).map((e) => [normPath(e.path), e]));
+        for (const x of list) {
+          const e = byPath.get(normPath(x.path));
+          if (!e) continue;
+          const state = e.error ? "error" : (e.last && PUB_STATE_OF_KIND[e.last.kind]) || "pending";
+          pubs[x.row.key] = { state, detail: e.error || (e.last && e.last.detail) || "" };
+        }
+      }
+      ui.pubs = pubs;
+      ui.pubPaths = paths;
+    } else {
+      ui.pubs = {};
+      ui.pubPaths = new Map();
+    }
+    ui.pubFailed = false;
+    if (sig) ui.pubSig = sig;
+    renderRows();
+  } catch (e) {
+    if (e.message !== "session") {
+      if (!ui.pubFailed) toast(e.message, "bad");
+      ui.pubFailed = true;
+    }
+  } finally {
+    pubBusy = false;
+    if (pubAgain) {
+      const again = pubAgain;
+      pubAgain = "";
+      refreshPubs(again === "again" ? "" : again);
+    }
+  }
+}
+
+// Pendant un crible : les états des releases du lot viennent de son état, sans
+// relire le journal à chaque pas.
+function applyRunPubs(run) {
+  const byPath = new Map((run.entries || []).map((e) => [normPath(e.path), e]));
+  let changed = false;
+  for (const [key, p] of ui.pubPaths) {
+    const e = p.source === run.source ? byPath.get(p.path) : null;
+    if (!e) continue;
+    const state = PUB_STATES.some((t) => t[0] === e.state) ? e.state : "pending";
+    const detail = e.detail || "";
+    const old = ui.pubs[key];
+    if (old && old.state === state && old.detail === detail) continue;
+    ui.pubs[key] = { state, detail };
+    changed = true;
+  }
+  if (changed) renderRows();
+}
+
+function pickedVisible() {
+  return ui.rows.filter((r) => ui.picked.has(r.key) && ui.visible.has(r.key));
+}
+
+function cribleActive(run) {
+  return !!run && (run.state === "running" || run.state === "paused" || run.state === "stopping") && !!(run.options && run.options.clientTorrent);
+}
+
+// Suivi du lot de crible : toutes les 3 s tant qu'il tourne ; ce que le journal
+// dit des releases est relu à chaque pas visible et à la fin.
+async function criblePoll() {
+  clearTimeout(ui.cribleTimer);
+  ui.cribleTimer = null;
+  let run = null;
+  try {
+    run = await api("/ui/batch/state");
+  } catch (e) {
+    if (e.message === "session") return;
+  }
+  const prev = ui.crible;
+  const mine = run && run.options && run.options.clientTorrent ? run : null;
+  const sig = mine ? [mine.state, mine.done, mine.total, mine.label, mine.detail, mine.current].join("|") : "";
+  ui.crible = mine;
+  if (mine && mine.mediainfoWanted && window.lotServeMediaInfo) window.lotServeMediaInfo(mine.mediainfoWanted);
+  if (sig !== ui.cribleSig) {
+    ui.cribleSig = sig;
+    if (cribleActive(mine)) applyRunPubs(mine);
+  }
+  if (cribleActive(prev) && !cribleActive(mine)) {
+    if (mine) applyRunPubs(mine);
+    refreshPubs("");
+  }
+  renderSelection();
+  if (cribleActive(mine)) ui.cribleTimer = setTimeout(criblePoll, 3000);
+  else if (cribleActive(prev) && mine) {
+    const sim = mine.options.sim;
+    toast(mine.stopped ? "Crible arrêté." : "Crible terminé" + (sim ? " en simulation" : "") + ".", "ok");
+  }
+}
+
+async function criblePicked() {
+  const all = pickedVisible();
   const rows = all.filter((r) => !detagBlocked(r));
   const off = all.length - rows.length;
   if (off) toast(off + " " + plural(off, "copie sans tag laissée", "copies sans tag laissées") + " de côté : release d'une team qui interdit le réupload, ou d'un groupe refusé.", "bad");
   if (!rows.length) return;
-  const btn = $("#pick-lot");
+  const btn = $("#pick-crible");
   btn.disabled = true;
   try {
     const { ok, bad } = await localPaths(rows);
@@ -1466,13 +1667,44 @@ async function lotPicked() {
     const local = ok.filter((x) => x.source === "local");
     const use = local.length ? local : ok;
     if (use.length < ok.length) toast("Les releases de la seedbox passeront dans un second lot : celui-ci prend celles de " + localLabel().toLowerCase() + ".");
-    const hits = {};
-    for (const x of use) if (ui.reqs[x.row.key]) hits[x.path] = ui.reqs[x.row.key];
-    window.lotFromPaths(use.map((x) => x.path), use[0].source, hits);
+    if (!pub.ctx) await loadCtx();
+    if (!pub.ctx) return toast("Publication impossible : " + (pub.ctxError || "V3X injoignable"), "bad");
+    const st = await api("/ui/state");
+    const options = {
+      sim: $("#pick-sim").checked,
+      max: Math.max(0, Math.floor(Number($("#pick-max").value) || 0)),
+      clientTorrent: true,
+      video: false,
+      cap: 0,
+      maxGib: 0,
+      fixName: false,
+      waitCheck: false,
+      seedLater: false,
+      keepNfo: false,
+      links: false,
+    };
+    const run = await api("/ui/batch/start", { path: "", source: use[0].source, paths: use.map((x) => x.path), options, boot: st.boot });
+    for (const x of use) ui.picked.delete(x.row.key);
+    ui.cribleSig = "";
+    ui.crible = run && run.options && run.options.clientTorrent ? run : null;
+    renderRows();
+    criblePoll();
   } catch (e) {
     if (e.message !== "session") toast(e.message, "bad");
+    if (e.status === 409) criblePoll();
   } finally {
     btn.disabled = false;
+    renderSelection();
+  }
+}
+
+async function cribleStop() {
+  try {
+    await api("/ui/batch/stop", {});
+    toast("Le crible s'arrête après la release en cours.");
+    criblePoll();
+  } catch (e) {
+    if (e.message !== "session") toast(e.message, "bad");
   }
 }
 
@@ -1514,6 +1746,7 @@ function renderRows() {
       ui.tab = t.id;
       ui.shown = PAGE;
       renderRows();
+      if (t.id === "none") criblePoll();
     });
     tabs.append(b);
   }
@@ -1545,6 +1778,27 @@ function renderRows() {
     cb.checked = hideForbidden();
     filterBox.lastChild.textContent = (forbidden === 1 ? " Masquer la release" : " Masquer les " + forbidden + " releases") + " que V3X refusera (team qui interdit le réupload, groupe refusé)";
     if (cb.checked) list = list.filter((r) => !blocked(r));
+  }
+  const chips = $("#none-chips");
+  chips.classList.toggle("hidden", tab.id !== "none" || !list.length);
+  if (tab.id === "none") {
+    const n = {};
+    for (const r of list) n[pubStateOf(r)] = (n[pubStateOf(r)] || 0) + 1;
+    chips.replaceChildren();
+    for (const id of PUB_CHIPS) {
+      const b = el("button", "tab small");
+      b.type = "button";
+      b.setAttribute("aria-selected", String(ui.pubFilter === id));
+      b.append(el("span", null, id ? pubLabel(id) : "Toutes"), el("span", "n", String(id ? n[id] || 0 : list.length)));
+      b.addEventListener("click", () => {
+        ui.pubFilter = id;
+        ui.shown = PAGE;
+        renderRows();
+      });
+      chips.append(b);
+    }
+    if (ui.pubFilter) list = list.filter((r) => pubStateOf(r) === ui.pubFilter);
+    ui.visible = new Set(list.map((r) => r.key));
   }
   if (tab.id === "none") {
     const best = (r) => Math.max(-1, ...(ui.reqs[r.key] || []).filter((h) => !h.mine).map((h) => h.reward || 0));
@@ -1706,6 +1960,11 @@ function rowEl(r) {
           ? ["À l'arrêt", "warn"] // torrent V3X arrêté dans le client : ne seede pas (Encrypted_Shards, 1.1.45)
           : STATUS[r.status] || [r.status, ""];
   box.append(el("span", "pill " + kind, label));
+  if (r.status === "none" && !r.own) {
+    const st = pubStateOf(r);
+    box.replaceChildren(el("span", "pill " + (PUB_STATE_KIND[st] || ""), pubLabel(st)));
+    if (ui.pubs[r.key] && ui.pubs[r.key].detail) box.append(el("div", "sub", ui.pubs[r.key].detail));
+  }
   if (r.own && r.own.state === "checking" && r.own.progress > 0) {
     const bar = el("div", "mini");
     const i = el("i");
@@ -1731,7 +1990,7 @@ function rowEl(r) {
     box.append(bar);
   }
   if (canPick(r)) {
-    const b = el("button", "btn small", "Publier");
+    const b = el("button", "btn small", pubStateOf(r) === "review" ? "Revoir" : "Publier");
     b.type = "button";
     b.title = "Ouvre la fiche de cette release dans Publier : le .torrent est fabriqué sur ses fichiers, puis elle part en seed.";
     b.addEventListener("click", () => publishRow(r, b));
@@ -1846,7 +2105,7 @@ function toggle(key, on) {
   else set.delete(key);
   renderSelection();
   const tab = TABS.find((t) => t.id === ui.tab);
-  const addable = ui.rows.filter((r) => tabOfRow(r).id === tab.id && checkable(r));
+  const addable = ui.rows.filter((r) => tabOfRow(r).id === tab.id && checkable(r) && (tab.id !== "none" || ui.visible.has(r.key)));
   $("#check-all").checked = addable.length > 0 && addable.every((r) => setOf(r).has(r.key));
 }
 
@@ -1860,14 +2119,25 @@ function renderSelection() {
   const none = ui.tab === "none";
   $("#actionbar").classList.toggle("hidden", n === 0 || ui.view !== "cross" || none);
   $("#apply").textContent = multiClients() ? "Ajouter à mes clients" : "Ajouter à mon client";
-  const picked = ui.rows.filter((r) => ui.picked.has(r.key));
+  const picked = pickedVisible();
   const p = picked.length;
+  const hidden = ui.rows.filter((r) => ui.picked.has(r.key)).length - p;
   $("#pick-count").textContent = String(p);
-  $("#pick-label").textContent = plural(p, "release choisie", "releases choisies");
+  $("#pick-label").textContent = plural(p, "release choisie", "releases choisies") + (hidden > 0 ? " (" + hidden + " " + plural(hidden, "autre cachée", "autres cachées") + " par un filtre, laissée" + (hidden > 1 ? "s" : "") + " de côté)" : "");
   $("#pick-size").textContent = fmtSize(picked.reduce((a, r) => a + r.size, 0));
   $("#pick-publish").disabled = p !== 1;
-  $("#pick-publish").title = p === 1 ? "" : "Publier ouvre une release à la fois : le Lot en prend plusieurs";
-  $("#pick-bar").classList.toggle("hidden", p === 0 || ui.view !== "cross" || !none);
+  $("#pick-publish").title = p === 1 ? "" : "Publier ouvre une release à la fois : « Passer au crible » en prend plusieurs";
+  const run = ui.crible;
+  const live = cribleActive(run);
+  const busy = live || (!!run && run.state === "running");
+  $("#pick-crible").disabled = busy || p === 0;
+  const line = $("#pick-run");
+  line.classList.toggle("hidden", !live);
+  $("#pick-opts").classList.toggle("hidden", live);
+  $("#pick-stop").classList.toggle("hidden", !live);
+  $("#pick-stop").disabled = !live || run.state === "stopping";
+  if (live) line.textContent = [run.label, run.detail].filter(Boolean).join(" · ") || "Crible en cours…";
+  $("#pick-bar").classList.toggle("hidden", (p === 0 && !hidden && !live) || ui.view !== "cross" || !none);
 }
 
 async function applySelected() {
@@ -1995,6 +2265,7 @@ function setView(v, fromHistory) {
   $("#view-seed").classList.toggle("hidden", v !== "seed");
   $("#view-library").classList.toggle("hidden", v !== "library");
   if (v === "history") loadHistory();
+  if (v === "cross") criblePoll();
   if (window.pubShow) window.pubShow(v === "publish");
   if (window.batchShow) window.batchShow(v === "batch");
   if (window.seedShow) window.seedShow(v === "seed");
@@ -2093,9 +2364,10 @@ async function boot() {
     }
   });
   $("#apply").addEventListener("click", applySelected);
-  $("#pick-lot").addEventListener("click", lotPicked);
+  $("#pick-crible").addEventListener("click", criblePicked);
+  $("#pick-stop").addEventListener("click", cribleStop);
   $("#pick-publish").addEventListener("click", () => {
-    const r = ui.rows.find((x) => ui.picked.has(x.key));
+    const r = pickedVisible()[0];
     if (r) publishRow(r, $("#pick-publish"));
   });
   // Tri : 1er clic (taille : la plus grosse d'abord), 2e clic dans l'autre
@@ -2115,6 +2387,7 @@ async function boot() {
     const tab = TABS.find((t) => t.id === ui.tab);
     for (const r of ui.rows) {
       if (tabOfRow(r).id !== tab.id || !checkable(r)) continue;
+      if (tab.id === "none" && !ui.visible.has(r.key)) continue;
       if (ev.target.checked) setOf(r).add(r.key);
       else setOf(r).delete(r.key);
     }
@@ -2129,7 +2402,6 @@ async function boot() {
     for (const r of ui.rows) {
       if (filterMatch(r)) continue;
       ui.selected.delete(r.key);
-      ui.picked.delete(r.key);
     }
     ui.shown = PAGE;
     renderRows();
@@ -2198,6 +2470,7 @@ async function boot() {
     return;
   }
   poll();
+  criblePoll();
 }
 
 boot();

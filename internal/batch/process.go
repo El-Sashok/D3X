@@ -70,6 +70,11 @@ func (e *Engine) waitReady(l *lot, en *Entry, j *publish.Job, cancel func()) (*p
 		cancel()
 		return nil, false
 	}
+	if err == nil && (j2.NoClientTorrent || j2.FolderBusy) {
+		cancel()
+		e.decide(l.src, en, "review", j2.Error, "")
+		return nil, false
+	}
 	if err != nil || j2.State != publish.StReady {
 		cancel()
 		msg := "le .torrent n'a pas pu être fabriqué"
@@ -147,7 +152,7 @@ func (e *Engine) process(l *lot, en *Entry) {
 		why = "contient un exécutable : jamais publié par un lot"
 	case o.Video && !en.Video && !en.Audio:
 		why = "ni vidéo ni album (option « Vidéos et albums seulement »)"
-	case o.Cap > 0 && float64(en.Size) > o.Cap*gib:
+	case !o.ClientTorrent && o.Cap > 0 && float64(en.Size) > o.Cap*gib:
 		why = "au-delà du plafond de " + fmtNum(o.Cap) + " Gio : pas hachée"
 	case en.Flat:
 		why = "dossier sans fichier à sa racine (collection, plusieurs releases ?)"
@@ -169,7 +174,7 @@ func (e *Engine) process(l *lot, en *Entry) {
 		}
 		return
 	}
-	j, err := e.deps.PubStart(ctx, src, en.Path)
+	j, err := e.deps.PubStart(ctx, src, en.Path, o.ClientTorrent)
 	if err != nil {
 		e.decide(src, en, "error", err.Error(), "")
 		return
@@ -206,6 +211,11 @@ func (e *Engine) process(l *lot, en *Entry) {
 		cancel()
 		e.decide(src, en, "review", goneText(j.Gone)+" : jamais republiée par un lot, « Revoir » si la raison ne s'applique plus", "")
 		return
+	}
+	if o.ClientTorrent {
+		if _, ok := e.waitReady(l, en, j, cancel); !ok {
+			return
+		}
 	}
 
 	// MediaInfo pendant le hachage.
@@ -531,7 +541,7 @@ func (e *Engine) processReady(l *lot, en *Entry) {
 		e.set(func(*Run) { en.Detail = "serait publiée avec ta fiche : " + summary })
 		return
 	}
-	j, err := e.deps.PubStart(l.site, src, en.Path)
+	j, err := e.deps.PubStart(l.site, src, en.Path, r.Options.ClientTorrent)
 	if err != nil {
 		e.decide(src, en, "error", err.Error(), "")
 		return

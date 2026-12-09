@@ -75,6 +75,7 @@
     <div class="notice warn hidden" id="scan-warn"></div>
 
     <div class="tabs hidden" id="tabs" role="tablist"></div>
+    <div class="tabs hidden" id="none-chips"></div>
     <div class="list-filter hidden" id="list-filter">
       <input type="text" id="f-text" spellcheck="false" autocomplete="off" aria-label="Filtrer la liste" placeholder="Filtrer : 1080p MULTi -720p (un « - » devant un mot l'écarte)">
       <span class="small muted" id="f-text-n"></span>
@@ -399,6 +400,7 @@
     </div>
 
     <p class="hint hidden" id="b-tags-warn"></p>
+    <p class="hint hidden" id="b-clients-warn"></p>
 
     <div class="progress hidden" id="b-progress">
       <div class="progress-txt"><span id="b-progress-label"></span><span id="b-progress-detail" class="muted"></span></div>
@@ -407,6 +409,7 @@
 
     <div class="tabs hidden" id="b-tabs" role="tablist"></div>
     <p class="hint hidden" id="b-retry-line"><button type="button" class="btn small primary" id="b-retry"></button> <span id="b-retry-how"></span></p>
+    <p class="hint hidden" id="b-send-line"><button type="button" class="btn small primary" id="b-send"></button> Les releases cochées s'ouvrent dans Cross-seed ▸ Pas sur V3X, cochées : le crible reste à lancer là-bas.</p>
     <p class="hint hidden" id="b-reset-line"><button type="button" class="btn small" id="b-reset"></button> Les décisions du lot sont oubliées pour ces releases : rien n'est publié ni effacé.</p>
     <div class="table-wrap hidden" id="b-wrap">
       <table class="rows">
@@ -446,9 +449,14 @@
 
 <div class="actionbar hidden" id="pick-bar">
   <div class="sel"><b id="pick-count">0</b> <span id="pick-label">release choisie</span> · <span id="pick-size">0 octet</span></div>
-  <p class="how">Le Lot les passe au crible, en simulation d'abord : il ne publie seul que ce qui est sûr.</p>
+  <p class="how hidden" id="pick-run"></p>
+  <div class="how" id="pick-opts">
+    <label class="check inline"><input type="checkbox" id="pick-sim" checked> Simulation (rien n'est publié)</label>
+    <label class="inline-field">Au plus <input type="number" id="pick-max" min="0" value="0"> publications (0 = sans limite)</label>
+  </div>
   <button class="btn" id="pick-publish">Publier</button>
-  <button class="btn primary" id="pick-lot">Passer au crible du Lot</button>
+  <button class="btn primary" id="pick-crible">Passer au crible</button>
+  <button class="btn hidden" id="pick-stop">Arrêter</button>
 </div>
 
 <div class="actionbar hidden" id="pub-bar">
